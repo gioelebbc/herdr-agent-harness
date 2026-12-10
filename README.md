@@ -102,7 +102,7 @@ I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config
 ## Limiti noti
 
 - In modalità Modifiche gli agenti non possono lanciare comandi (test, lint): non c'è un terminale per approvarli. Auto li lancia tutti.
-- Con alcuni account Google la modalità Auto di Gemini non è disponibile: in chat non può lanciare comandi, salvo quelli permessi con `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
+- Con alcuni account Google la modalità Auto di Gemini non è disponibile: l'harness usa al suo posto `accept-edits`. Per i comandi serve `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` (es. `command(*)`), altrimenti in chat vengono rifiutati.
 - Il limite di agenti di `.agents/config.json` vale per chat e pannelli, non per il menu "+" di Herdr.
 - La quota Claude si aggiorna solo quando gira una chat.
 - Pensato e provato su macOS: gli script usano `/bin/zsh`. `dictate.mjs` supporta Windows (dshow) ma il resto non è stato provato lì.

@@ -53,6 +53,10 @@ const MODES = {
   claude: { plan: "plan", edits: "acceptEdits", auto: "auto" },
   gemini: { plan: "plan", edits: "accept-edits", auto: "auto" },
 };
+// Alcuni account Google non hanno la modalità auto: agy ripiega su una che non può nemmeno
+// modificare file. Al primo avviso lo segno, e da lì "Auto" usa accept-edits.
+const noAutoPath = path.join(path.dirname(dir), "gemini-no-auto");
+if (fs.existsSync(noAutoPath)) MODES.gemini.auto = "accept-edits";
 let cmd, argv, pre;
 // --add-dir: cartelle extra leggibili/scrivibili (es. la task list del repo principale da un worktree).
 const addDirs = (args["add-dir"] ?? "").split("\n").filter(Boolean);
@@ -83,6 +87,7 @@ fs.writeFileSync(livePath, "");
 emit({ t: "start", mode });
 
 const child = spawn(cmd, argv, { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+let stopping = false; // Esc o Stop: claude esce con 143 invece che con un segnale
 let stderr = "", buf = "", finished = false, geminiPlanFile = null, claudePlanFile = null, sawText = false;
 
 function finish(e) {
@@ -183,13 +188,16 @@ child.stdout.on("data", (d) => {
     try { agent === "claude" ? onClaude(m) : onGemini(m); } catch (err) { emit({ t: "error", text: "runner: " + err.message }); }
   }
 });
-child.stderr.on("data", (d) => { stderr = (stderr + d).slice(-4000); });
+child.stderr.on("data", (d) => {
+  stderr = (stderr + d).slice(-4000);
+  if (agent === "gemini" && /--mode auto is not available/.test(stderr)) try { fs.writeFileSync(noAutoPath, ""); } catch {}
+});
 child.on("error", (err) => { emit({ t: "error", text: `Non riesco ad avviare ${cmd}: ${err.message}` }); finish({ ok: false }); cleanup(1); });
 child.on("close", (code, signal) => {
   if (!finished) {
-    if (signal) emit({ t: "error", text: "Interrotto." });
+    if (signal || stopping) emit({ t: "error", text: "Interrotto." });
     else if (code !== 0) emit({ t: "error", text: clip(stderr || `${cmd} è uscito con codice ${code}`, 2000) });
-    finish({ ok: code === 0 && !signal, stopped: Boolean(signal) });
+    finish({ ok: code === 0 && !signal, stopped: Boolean(signal) || stopping });
   }
   cleanup(0);
 });
@@ -198,6 +206,6 @@ function cleanup(code) {
   try { fs.unlinkSync(pidPath); } catch {}
   process.exit(code);
 }
-const stop = () => { if (!child.killed) child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 3000).unref(); };
+const stop = () => { stopping = true; if (!child.killed) child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 3000).unref(); };
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
