@@ -57,6 +57,19 @@ function swapStatus() {
   };
 }
 
+// Consumo di Gemini in percentuale, come per Claude (agy dà quanto resta).
+function geminiUsage() {
+  const r = sh("agy", ["usage", "--json"], { timeout: 12000 });
+  try {
+    const g = JSON.parse(r.out).command.data.groups.find((x) => /gemini/i.test(x.name));
+    const of = (w) => {
+      const b = g.buckets.find((x) => x.window === w);
+      return b ? { used: Math.round((1 - b.remaining_fraction) * 100), reset: b.reset_time ?? null } : null;
+    };
+    return { h5: of("5h"), d7: of("weekly") };
+  } catch { return null; }
+}
+
 async function dashboardUp(restart = false) {
   if (!restart && (await portUp(cfg.dashboardPort))) return;
   if (loaded(cfg.dashboardLabel)) must(sh("launchctl", ["kickstart", ...(restart ? ["-k"] : []), `${domain}/${cfg.dashboardLabel}`]), "La dashboard non parte");
@@ -76,7 +89,7 @@ if (cmd === "status") {
   console.log(JSON.stringify({
     project: cfg.project, dashboard, releasing: releasing(), loop: loaded(cfg.nightlyLabel),
     docker: sh("docker", ["info", "--format", "ok"], { timeout: 6000 }).ok,
-    dev: cfg.dev ? { ...cfg.dev, up: dev } : null, swap: swapStatus(),
+    dev: cfg.dev ? { ...cfg.dev, up: dev } : null, swap: swapStatus(), gemini: geminiUsage(),
   }));
 } else if (cmd === "review") {
   console.log(must(loopctl("review"), "Richieste non lette").out);

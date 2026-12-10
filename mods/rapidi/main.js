@@ -6,6 +6,12 @@ import { exec, appHome, theme, props, closeOverlay, notify, run, spaces } from "
 
 const quote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const servizi = (...args) => exec("/bin/zsh", ["-lc", ["node", `${appHome()}/harness/servizi.mjs`, ...args].map(quote).join(" ")], { timeout: 60000 });
+const when = (iso) => {
+  if (!iso) return "";
+  const d = new Date(iso), two = (n) => String(n).padStart(2, "0");
+  const hour = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  return d.toDateString() === new Date().toDateString() ? ` (si azzera alle ${hour})` : ` (si azzera il ${d.getDate()}/${d.getMonth() + 1} alle ${hour})`;
+};
 const pct = (n) => (n === null || n === undefined ? "–" : `${Math.round(n)}%`);
 
 export default class Rapidi extends View {
@@ -14,7 +20,7 @@ export default class Rapidi extends View {
     this.focus.focus();
     this.busy = null;
     this.load(cx);
-    cx.timer.every(15000, (cx) => { if (!this.busy) this.load(cx); });
+    cx.timer.every(30000, (cx) => { if (!this.busy) this.load(cx); });
   }
 
   load(cx) {
@@ -90,6 +96,10 @@ export default class Rapidi extends View {
         .child(div().flex_none().text_size(11.5).text_color((x.h5 ?? 0) >= 80 || (x.d7 ?? 0) >= 80 ? t.blocked : t.dim).child(`5 ore ${pct(x.h5)} · 7 giorni ${pct(x.d7)}`))
         .child(x.active ? div().w(58).flex_none().text_size(11.5).text_color(t.done).child("In uso")
           : this.button(`swap-${x.number}`, t, "Usa", (cx) => this.act(`swap-${x.number}`, ["swap", String(x.number)], `Ora Claude usa ${x.name}`, cx))));
+    }
+    if (s.gemini) {
+      const { h5, d7 } = s.gemini, full = Math.max(h5?.used ?? 0, d7?.used ?? 0) >= 100;
+      out.push(this.row(t, !full, "Gemini", `Usato: 5 ore ${pct(h5?.used)}${when(h5?.reset)} · 7 giorni ${pct(d7?.used)}${when(d7?.reset)}`));
     }
     out.push(this.row(t, s.docker, "Docker", s.docker ? "Acceso" : "Spento: test e giro delle segnalazioni si fermano",
       !s.docker && this.button("docker", t, "Avvia", (cx) => this.act("docker", ["docker-start"], "Docker si sta avviando", cx), true)));

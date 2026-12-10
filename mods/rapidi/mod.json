@@ -1,8 +1,8 @@
 {
   "place": "none",
   "title": "Comandi rapidi",
-  "overlay": { "kind": "dialog", "width": 600, "height": 0.7 },
+  "overlay": { "kind": "dialog", "width": 600, "height": 0.8 },
   "palette": [
-    { "title": "Comandi rapidi: dashboard, Claude Swap, Docker, ambiente", "command": "mod.open", "args": { "name": "rapidi" }, "words": "rapidi servizi avvia riavvia dashboard revisione swap account docker dev giro" }
+    { "title": "Comandi rapidi: dashboard, Claude Swap, Docker, ambiente", "command": "mod.open", "args": { "name": "rapidi" }, "words": "rapidi servizi avvia riavvia dashboard revisione swap account gemini limiti quota docker dev giro" }
   ]
 }
