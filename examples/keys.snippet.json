@@ -1,0 +1,6 @@
+{
+  "global": {
+    "cmd-o": "mod.open:progetti",
+    "cmd-shift-t": "layout.toggle:tasks"
+  }
+}

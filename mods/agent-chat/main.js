@@ -1,0 +1,539 @@
+// Chat con l'agente del progetto, senza terminale.
+// Scegli Claude o Gemini e la modalità (Piano / Modifiche / Auto, ⇧Tab per cambiare).
+// Ogni turno gira con harness/runner.mjs in background; la chat legge gli eventi
+// da ~/.config/herdr-app/data/agent-chat/<id>/. Se cambi agente a metà chat, il
+// nuovo agente riceve il riassunto di quello che è successo dopo il suo ultimo turno.
+// Props: { folder, chat, agent?, mode?, draft?, resume?: { agent, session, title, from } }
+
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, TextareaState, Textarea, TextView, ScrollHandle } from "gpui-base";
+import { exec, appHome, home, readTextFile, writeTextFile, theme, props, notify, run, nextCommand, panes, focused, playSound, shared, setShared } from "herdr";
+import { mkdir } from "fs/promises";
+
+const AGENTS = {
+  claude: { name: "Claude", icon: () => image("icons/claude.svg").size(13) },
+  gemini: { name: "Gemini", icon: () => svg("icons/gemini.svg").size(13).text_color("#8e75b2") },
+};
+const MODES = [
+  { key: "plan", name: "Piano", hint: "legge e propone, non modifica", color: "ansi4" },
+  { key: "edits", name: "Modifiche", hint: "modifica i file, comandi limitati", color: "ansi3" },
+  { key: "auto", name: "Auto", hint: "modifica ed esegue comandi da solo", color: "ansi1" },
+];
+const tilde = (p) => (p && p.startsWith(home() + "/") ? "~" + p.slice(home().length) : p);
+const baseName = (p) => (p ?? "").replace(/\/+$/, "").split("/").pop();
+const today = () => new Date().toISOString().slice(0, 10);
+const slug = (s) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "piano";
+const shellQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+const PANES = "agent-chat.panes"; // pane id -> chat id, per ritrovare la propria pane
+
+// Se folder è un worktree git, la task list condivisa vive nel checkout principale.
+async function worktreeInfo(folder) {
+  const r = await exec("git", ["-C", folder, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--abbrev-ref", "HEAD"]).catch(() => null);
+  if (!r || r.code !== 0) return null;
+  const [top, common, branch] = r.stdout.trim().split("\n");
+  const main = common.endsWith("/.git") ? common.slice(0, -5) : null;
+  return main && main !== top ? { main, top, branch } : null;
+}
+
+function quotaLine(q) {
+  const bits = [];
+  const c = q?.claude;
+  if (c?.five_hour) bits.push({ text: `Claude 5h ${Math.round(c.five_hour.utilization * 100)}%`, hot: c.five_hour.utilization >= 0.8 });
+  if (c?.seven_day) bits.push({ text: `7g ${Math.round(c.seven_day.utilization * 100)}%`, hot: c.seven_day.utilization >= 0.8 });
+  const g = q?.gemini;
+  if (g && g.date === today()) bits.push({ text: `Gemini oggi ${Math.round(g.tokens / 1000)}k tok`, hot: false });
+  return bits;
+}
+const kTok = (n) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+
+export default class AgentChat extends View {
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.folder = p.folder ?? home();
+    this.chat = p.chat ?? (Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+    this.dir = `${appHome()}/data/agent-chat/${this.chat}`;
+    this.config = { agents: ["claude", "gemini"], defaultAgent: "claude", defaultMode: "plan" };
+    this.agent = p.agent ?? null;
+    this.mode = p.mode ?? null;
+    this.events = [];
+    this.live = "";
+    this.running = false;
+    this.hasHarness = true;
+    this.input = TextareaState.new({ placeholder: "Scrivi all'agente…  (⌘Invio invia · ⇧Tab cambia modalità)", value: p.draft ?? "" });
+    this.input.set_auto_grow(2, 12);
+    this.input.on("submit", (_e, cx) => this.send(cx));
+    this.input.focus();
+    cx.timer.after(300, () => this.input.focus());
+    this.scroll = ScrollHandle.new();
+    this.lastCount = -1;
+    this.wt = null;
+    this.quota = null;
+    this.myPane = null;
+    this.dict = null; // dettatura: { status: starting|recording|transcribing, since }
+    this.dictDir = `${appHome()}/data/dictation/${this.chat}`;
+
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(`${this.folder}/.agents/config.json`);
+        if (text) this.config = { ...this.config, ...JSON.parse(text) };
+      } catch {}
+      this.wt = await worktreeInfo(this.folder);
+      this.hasHarness = (await readTextFile(`${this.folder}/.agents/TASKS.md`)) !== null
+        || (this.wt && (await readTextFile(`${this.wt.main}/.agents/TASKS.md`)) !== null);
+      const allowed = this.allowed();
+      if (!this.agent || !allowed.includes(this.agent)) this.agent = allowed.includes(this.config.defaultAgent) ? this.config.defaultAgent : allowed[0];
+      if (!this.mode) this.mode = this.config.defaultMode ?? "plan";
+      await this.refresh();
+      // Ripresa di una sessione nata altrove (terminale, app Claude): la chat parte dalla sua sessione.
+      if (p.resume?.session && AGENTS[p.resume.agent] && !this.events.some((e) => e.t === "session" && e.id === p.resume.session)) {
+        await mkdir(this.dir, { recursive: true });
+        const eventsPath = `${this.dir}/events.jsonl`;
+        const cur = await readTextFile(eventsPath);
+        const at = Date.now();
+        const add = [
+          { t: "session", id: p.resume.session, agent: p.resume.agent, at },
+          { t: "resumed", agent: p.resume.agent, title: p.resume.title ?? "", from: p.resume.from ?? "terminale", at },
+        ].map((e) => JSON.stringify(e) + "\n").join("");
+        await writeTextFile(eventsPath, (cur ?? "") + add, cur);
+        await this.writeMeta(p.resume.title || "Sessione ripresa");
+        if (this.allowed().includes(p.resume.agent)) this.agent = p.resume.agent;
+        await this.refresh();
+      }
+      // La bozza iniziale serve solo a una chat nuova: dopo un riavvio non deve ricomparire.
+      if (p.draft && this.events.some((e) => e.t === "user") && this.input.value() === p.draft) this.input.set_value("");
+      cx.notify();
+    });
+    // Comandi da palette/tastiera: herdr-app do agent-chat.send | agent-chat.mode | agent-chat.stop
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "send") this.send(cx);
+        else if (c === "mode") this.cycleMode();
+        else if (c === "stop") this.stop(cx);
+        else if (c === "focus") this.input.focus();
+        else if (c === "dictate") this.toggleDictation(cx);
+        cx.notify();
+      }
+    });
+    this.claimPane();
+    cx.timer.every(1500, () => this.claimPane());
+    cx.timer.every(250, (cx) => { if (this.dict && !this.dictPolling) this.pollDictation(cx); });
+    cx.timer.every(450, (cx) => {
+      if (!this.running || this.refreshing) return;
+      cx.spawn(async (cx) => { await this.refresh(); cx.notify(); });
+    });
+  }
+
+  // Ritrova la pane di questa chat (le pane dei mod non espongono le props).
+  claimPane() {
+    const map = { ...(shared(PANES) ?? {}) };
+    const mine = panes().filter((p) => p.mod === "agent-chat");
+    const live = new Set(mine.map((p) => p.pane));
+    let changed = false;
+    for (const id of Object.keys(map)) if (!live.has(id)) { delete map[id]; changed = true; }
+    let pane = Object.keys(map).find((id) => map[id] === this.chat) ?? null;
+    if (!pane) {
+      const free = mine.filter((p) => !map[p.pane]);
+      if (free.length === 1) { pane = free[0].pane; map[pane] = this.chat; changed = true; }
+    }
+    if (changed) setShared(PANES, map);
+    this.myPane = pane;
+  }
+
+  viewing() {
+    const f = focused();
+    return Boolean(this.myPane && f && f.pane === this.myPane);
+  }
+
+  // Fine turno: avviso + suono, solo se non stai già guardando questa chat.
+  finished() {
+    const last = [...this.events].reverse();
+    const done = last.find((e) => e.t === "done");
+    if (!done) return;
+    const who = AGENTS[done.agent]?.name ?? done.agent;
+    const plan = last.slice(0, last.indexOf(done) + 50).find((e) => e.t === "plan" && e.at >= (this.runningSince ?? 0) - 1000);
+    const text = last.find((e) => e.t === "text");
+    const error = last.find((e) => e.t === "error" && e.at >= (this.runningSince ?? 0) - 1000);
+    const blocked = Boolean(plan) || !done.ok;
+    playSound(blocked ? "blocked" : "done");
+    if (this.viewing()) return;
+    notify({
+      title: done.stopped ? `${who} interrotto · ${baseName(this.wt ? this.wt.main : this.folder)}` : !done.ok ? `${who}: errore · ${baseName(this.wt ? this.wt.main : this.folder)}` : plan ? `${who} ha un piano da approvare · ${baseName(this.wt ? this.wt.main : this.folder)}` : `${who} ha finito · ${baseName(this.wt ? this.wt.main : this.folder)}`,
+      body: ((error && !done.ok ? error.text : text?.text) ?? "").replace(/[#*`>]/g, "").split("\n").find((l) => l.trim())?.slice(0, 140) ?? "",
+      level: !done.ok ? "error" : plan ? "warning" : "success",
+      timeout: 12000,
+      action: this.myPane ? { name: "pane.focus", args: { pane: this.myPane } } : undefined,
+    });
+  }
+
+  allowed() {
+    const a = (this.config.agents ?? []).filter((k) => AGENTS[k]);
+    return a.length ? a : ["claude"];
+  }
+
+  async refresh() {
+    this.refreshing = true;
+    try {
+      const text = (await readTextFile(`${this.dir}/events.jsonl`)) ?? "";
+      const events = [];
+      for (const line of text.split("\n")) {
+        if (!line.trim()) continue;
+        try { events.push(JSON.parse(line)); } catch {}
+      }
+      this.events = events;
+      this.live = (await readTextFile(`${this.dir}/live.txt`)) ?? "";
+      const lastStart = events.map((e) => e.t).lastIndexOf("start");
+      const lastDone = events.map((e) => e.t).lastIndexOf("done");
+      const pid = await readTextFile(`${this.dir}/run.pid`);
+      this.running = lastStart > lastDone && pid !== null;
+      if (lastStart > lastDone && pid === null) this.running = false;
+      const wasRunning = this.wasRunning;
+      this.wasRunning = this.running;
+      if (wasRunning && !this.running) this.finished();
+      this.runningAgent = this.running ? events[lastStart].agent : null;
+      this.runningSince = this.running ? events[lastStart].at : this.runningSince;
+      try { this.quota = JSON.parse((await readTextFile(`${appHome()}/data/agent-chat/quota.json`)) ?? "null"); } catch {}
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  sessions() {
+    const s = {};
+    for (const e of this.events) if (e.t === "session") s[e.agent] = e.id;
+    return s;
+  }
+
+  // Quello che l'agente non ha visto: tutto dopo il suo ultimo turno (o tutta la chat).
+  contextFor(agent) {
+    let since = -1;
+    this.events.forEach((e, i) => { if (e.t === "done" && e.agent === agent) since = i; });
+    const lines = [];
+    for (const e of this.events.slice(since + 1)) {
+      if (e.t === "user") lines.push(`### Utente\n${e.text}`);
+      else if (e.t === "text" && e.agent !== agent) lines.push(`### ${AGENTS[e.agent]?.name ?? e.agent}\n${e.text}`);
+      else if (e.t === "plan" && e.agent !== agent) lines.push(`### Piano di ${AGENTS[e.agent]?.name ?? e.agent}\n${e.text}`);
+    }
+    let text = lines.join("\n\n");
+    if (text.length > 16000) text = "…\n" + text.slice(-16000);
+    return text;
+  }
+
+  async send(cx) {
+    const text = this.input.value().trim();
+    if (!text || this.running) return;
+    const agent = this.agent, mode = this.mode;
+    this.input.set_value("");
+    this.running = true;
+    this.runningAgent = agent;
+    this.runningSince = Date.now();
+    this.wasRunning = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await mkdir(this.dir, { recursive: true });
+        const context = this.contextFor(agent);
+        const session = this.sessions()[agent];
+        const wtNote = this.wt && !session
+          ? `Nota: lavori nel worktree ${this.wt.top} (branch ${this.wt.branch}). La task list condivisa è ${this.wt.main}/.agents/TASKS.md: aggiorna lo stato del task lì, non nel worktree. Le regole comuni sono in ${this.wt.main}/AGENTS.md (leggile se nel worktree mancano). Piani in .agents/plans/ e voci di CHANGELOG.md invece vanno nel worktree: fanno parte del branch.\n\n`
+          : "";
+        const prompt = wtNote + (context
+          ? `Contesto: in questa chat lavori insieme a un altro agente sullo stesso progetto. Ecco cosa è successo dopo il tuo ultimo intervento:\n\n${context}\n\n---\n\nNuova richiesta dell'utente:\n${text}`
+          : text);
+        const eventsPath = `${this.dir}/events.jsonl`;
+        const cur = await readTextFile(eventsPath);
+        await writeTextFile(eventsPath, (cur ?? "") + JSON.stringify({ t: "user", text, agent, mode, at: Date.now() }) + "\n", cur);
+        const promptPath = `${this.dir}/prompt.txt`;
+        await writeTextFile(promptPath, prompt, await readTextFile(promptPath));
+        await this.writeMeta(text);
+        const runner = `${appHome()}/harness/runner.mjs`;
+        const argv = [runner, "--agent", agent, "--mode", mode, "--cwd", this.folder, "--dir", this.dir, "--prompt-file", promptPath];
+        if (session) argv.push("--session", session);
+        if (this.wt) argv.push("--add-dir", this.wt.main);
+        const r = await exec("/bin/zsh", ["-lc", `nohup node ${argv.map(shellQuote).join(" ")} >${shellQuote(this.dir + "/runner.log")} 2>&1 &`], { cwd: this.folder });
+        if (r.code !== 0) throw new Error(r.stderr || "avvio non riuscito");
+      } catch (e) {
+        this.running = false;
+        notify({ title: "La chat non è partita", body: String(e?.message ?? e), level: "error" });
+      }
+      await new Promise((r) => cx.timer.after(400, r));
+      await this.refresh();
+      cx.notify();
+    });
+  }
+
+  async writeMeta(firstText) {
+    const path = `${this.dir}/meta.json`;
+    const cur = await readTextFile(path);
+    let meta = {};
+    try { meta = cur ? JSON.parse(cur) : {}; } catch {}
+    meta = { id: this.chat, folder: this.folder, title: meta.title ?? firstText.split("\n")[0].slice(0, 70), created: meta.created ?? Date.now(), updated: Date.now() };
+    await writeTextFile(path, JSON.stringify(meta, null, 2), cur);
+  }
+
+  stop(cx) {
+    cx.spawn(async (cx) => {
+      await exec("/bin/sh", ["-c", `[ -f ${shellQuote(this.dir + "/run.pid")} ] && kill "$(cat ${shellQuote(this.dir + "/run.pid")})"`]);
+      await new Promise((r) => cx.timer.after(600, r));
+      await this.refresh();
+      cx.notify();
+    });
+  }
+
+  savePlan(text, cx) {
+    cx.spawn(async () => {
+      const firstUser = this.events.find((e) => e.t === "user")?.text ?? "piano";
+      const base = `${this.folder}/.agents/plans/${today()}-${slug(firstUser.split("\n")[0])}`;
+      try {
+        await mkdir(`${this.folder}/.agents/plans`, { recursive: true });
+        let path = `${base}.md`;
+        for (let n = 2; (await readTextFile(path)) !== null; n++) path = `${base}-${n}.md`;
+        await writeTextFile(path, text.trim() + "\n", null);
+        notify({ title: "Piano salvato", body: tilde(path).replace(tilde(this.folder) + "/", ""), level: "success", timeout: 4000 });
+      } catch (e) {
+        notify({ title: "Non riesco a salvare il piano", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  initHarness(cx) {
+    cx.spawn(async (cx) => {
+      const r = await exec("/bin/zsh", ["-lc", `node ${shellQuote(appHome() + "/harness/init-project.mjs")} ${shellQuote(this.folder)}`]);
+      if (r.code === 0) {
+        this.hasHarness = true;
+        notify({ title: "Harness installato", body: "AGENTS.md, CLAUDE.md, CHANGELOG.md e .agents/ pronti", level: "success", timeout: 4000 });
+      } else notify({ title: "Installazione non riuscita", body: r.stderr || r.stdout, level: "error" });
+      cx.notify();
+    });
+  }
+
+  cycleMode() {
+    const i = MODES.findIndex((m) => m.key === this.mode);
+    this.mode = MODES[(i + 1) % MODES.length].key;
+  }
+
+  pill(id, t, label, active, color, onClick, enabled = true, icon = null) {
+    return h_flex().id(id).h(24).px(9).gap(5).items_center().rounded(12).flex_none().text_size(11.5)
+      .bg(active ? color : t.raised).text_color(active ? "#ffffff" : enabled ? t.foreground : t.dim)
+      .border_1().border_color(active ? color : t.border)
+      .when(enabled, (el) => el.hover((s) => s.bg(active ? color : t.hover)).on_click((_e, cx) => { onClick(cx); cx.notify(); }))
+      .when(Boolean(icon), (el) => el.child(icon))
+      .child(label);
+  }
+
+  message(e, i, t) {
+    const who = AGENTS[e.agent]?.name ?? e.agent;
+    if (e.t === "user") {
+      const mode = MODES.find((m) => m.key === e.mode);
+      return v_flex().id("m" + i).items_end().gap(3).pl(60).child(
+        v_flex().px(12).py(8).rounded(10).bg(t.selected).text_color(t.foreground).text_size(13)
+          .child(TextView.markdown("u" + i, e.text).selectable(true)))
+        .child(div().text_size(10.5).text_color(t.dim).child(`a ${who} · ${mode?.name ?? e.mode}`));
+    }
+    if (e.t === "text") {
+      return v_flex().id("m" + i).gap(4).pr(30)
+        .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim).child(AGENTS[e.agent]?.icon() ?? div()).child(who))
+        .child(div().text_size(13).text_color(t.foreground).child(TextView.markdown("t" + i, e.text).selectable(true)))
+        .when(Boolean(e.last), (el) => el.child(h_flex().gap(6).child(this.smallButton("sp" + i, t, "Salva come piano", (cx) => this.savePlan(e.text, cx)))));
+    }
+    if (e.t === "tools") {
+      const open = this.expanded?.has(i);
+      const lastTool = e.list[e.list.length - 1];
+      const line = (x, k) => h_flex().id(`tl${i}-${k}`).gap(6).items_center().text_size(11).text_color(t.dim).overflow_hidden()
+        .child(div().flex_none().child(x.name)).child(div().overflow_hidden().child(x.detail ?? ""));
+      return v_flex().id("m" + i).gap(3).px(8).py(5).rounded(6).bg(t.surface)
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.expanded ??= new Set(); open ? this.expanded.delete(i) : this.expanded.add(i); cx.notify(); })
+        .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim).overflow_hidden()
+          .child(div().flex_none().child(`${open ? "▾" : "▸"} ${e.list.length} ${e.list.length === 1 ? "azione" : "azioni"}`))
+          .when(!open, (el) => el.child(div().overflow_hidden().child(`· ${lastTool.name} ${lastTool.detail ?? ""}`))))
+        .when(open, (el) => el.children(e.list.map(line)));
+    }
+    if (e.t === "plan") {
+      return v_flex().id("m" + i).gap(6).p(12).rounded(10).border_1().border_color(t[MODES[0].color] ?? t.accent).bg(t.surface)
+        .child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.foreground)
+          .child(AGENTS[e.agent]?.icon() ?? div()).child(`Piano proposto da ${who}`).child(div().flex_1())
+          .child(this.smallButton("pp" + i, t, "Salva in .agents/plans", (cx) => this.savePlan(e.text, cx)))
+          .child(this.smallButton("pa" + i, t, "Approva ed esegui (Auto)", (cx) => { this.mode = "auto"; this.input.set_value("Il piano va bene: procedi con l'implementazione e aggiorna TASKS.md e CHANGELOG.md."); this.send(cx); })))
+        .child(div().text_size(12.5).text_color(t.foreground).child(TextView.markdown("p" + i, e.text).selectable(true)));
+    }
+    if (e.t === "tool") {
+      return h_flex().id("m" + i).gap(6).items_center().text_size(11).text_color(t.dim).overflow_hidden()
+        .child(div().flex_none().child("⚙ " + e.name)).child(div().overflow_hidden().child(e.detail ?? ""));
+    }
+    if (e.t === "error") {
+      return div().id("m" + i).px(10).py(6).rounded(8).bg(t.surface).text_size(12).text_color(t.blocked).child(TextView.markdown("e" + i, e.text).selectable(true));
+    }
+    if (e.t === "resumed") {
+      return v_flex().id("m" + i).gap(4).px(12).py(9).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.foreground)
+          .child(AGENTS[e.agent]?.icon() ?? div()).child(`Sessione di ${who} ripresa (${e.from})`))
+        .when(Boolean(e.title), (el) => el.child(div().text_size(12).text_color(t.dim).child(e.title)))
+        .child(div().text_size(11).text_color(t.dim).child(`${who} ricorda tutta la conversazione: scrivi da dove ripartire. Se cambi agente, l'altro vede solo i messaggi di questa chat.`));
+    }
+    if (e.t === "done") {
+      const bits = [e.ok ? "fatto" : e.stopped ? "interrotto" : "finito con errori", `${e.secs ?? 0}s`];
+      if (e.tokens) bits.push(`${Math.round(e.tokens / 100) / 10}k token`);
+      return h_flex().id("m" + i).gap(8).items_center().text_size(10.5).text_color(t.dim)
+        .child(div().h(1).flex_1().bg(t.border)).child(`${who} · ${bits.join(" · ")}`).child(div().h(1).flex_1().bg(t.border));
+    }
+    return null;
+  }
+
+  smallButton(id, t, label, onClick) {
+    return div().id(id).px(7).py(2).rounded(5).text_size(10.5).text_color(t.dim).border_1().border_color(t.border)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+      .child(label);
+  }
+
+  render() {
+    const t = theme();
+    const allowed = this.allowed();
+    // Raggruppa le azioni consecutive; "Salva come piano" solo sull'ultima risposta del turno.
+    const shown = [];
+    for (const e of this.events) {
+      if (e.t === "tool") {
+        const prev = shown[shown.length - 1];
+        if (prev?.t === "tools") prev.list.push(e);
+        else shown.push({ t: "tools", agent: e.agent, list: [e] });
+      } else if (["user", "text", "plan", "error", "done", "resumed"].includes(e.t)) {
+        if (e.t === "done") for (let k = shown.length - 1; k >= 0 && shown[k].t !== "user"; k--) if (shown[k].t === "text") { shown[k] = { ...shown[k], last: true }; break; }
+        shown.push(e);
+      }
+    }
+    const items = shown.map((e, i) => this.message(e, i, t)).filter(Boolean);
+    if (this.running) {
+      const secs = Math.max(0, Math.round((Date.now() - (this.runningSince ?? Date.now())) / 1000));
+      items.push(v_flex().id("live").gap(4).pr(30)
+        .child(h_flex().gap(6).items_center().text_size(11).text_color(t.working)
+          .child(AGENTS[this.runningAgent]?.icon() ?? div())
+          .child(`${AGENTS[this.runningAgent]?.name ?? ""} sta lavorando · ${secs}s`))
+        .when(Boolean(this.live.trim()), (el) => el.child(div().text_size(13).text_color(t.foreground).child(TextView.markdown("live-md", this.live)))));
+    }
+    if (items.length !== this.lastCount || this.running) {
+      this.lastCount = items.length;
+      if (items.length) this.scroll.scroll_to_item(items.length - 1);
+    }
+    const mode = MODES.find((m) => m.key === this.mode) ?? MODES[0];
+    const empty = !shown.length && !this.running;
+
+    return v_flex().id("agent-chat").size_full().bg(t.background).text_size(13)
+      .on_key_down((e, cx) => {
+        if (e.key === "tab" && e.modifiers.shift) { this.cycleMode(); cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "enter" && e.modifiers.platform) { this.send(cx); cx.stop_propagation(); }
+        else if (e.key === "escape" && this.dict?.status === "recording") { this.cancelDictation(); cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "escape" && this.running) { this.stop(cx); cx.stop_propagation(); }
+        else if (e.key === "m" && e.modifiers.platform && e.modifiers.shift) { this.toggleDictation(cx); cx.stop_propagation(); }
+      })
+      // Intestazione
+      .child(h_flex().h(40).flex_none().px(14).gap(8).items_center().border_b_1().border_color(t.border).bg(t.chrome)
+        .child(div().text_size(13).text_color(t.foreground).child(baseName(this.folder)))
+        .child(div().text_size(11).text_color(t.dim).overflow_hidden().child(this.events.find((e) => e.t === "user")?.text.split("\n")[0].slice(0, 60) ?? this.events.find((e) => e.t === "resumed")?.title?.slice(0, 60) ?? "Nuova chat"))
+        .child(div().flex_1())
+        .child(this.smallButton("new-chat", t, "+ Nuova chat", () => run("tab.new", { name: "Chat", mod: "agent-chat", props: { folder: this.folder, chat: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), agent: this.agent, mode: this.mode } })))
+        .child(this.smallButton("toggle-tasks", t, "Task", () => run("layout.toggle", { id: "tasks" }))))
+      // Banner harness mancante
+      .when(!this.hasHarness && this.folder !== home() && this.folder !== "/", (el) => el.child(h_flex().flex_none().mx(14).mt(10).px(12).py(8).gap(10).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(div().flex_1().text_size(12).text_color(t.foreground).child("Questo progetto non ha ancora i file condivisi (AGENTS.md, task, changelog, piani)."))
+        .child(this.pill("init-h", t, "Installa harness", true, t.accent, (cx) => this.initHarness(cx)))))
+      // Messaggi
+      .child(v_flex().id("chat-scroll").flex_1().min_h(0).px(18).py(14).gap(12).overflow_y_scrollbar().track_scroll(this.scroll)
+        .when(empty, (el) => el.child(v_flex().gap(6).pt(40).items_center().text_color(t.dim)
+          .child(div().text_size(15).text_color(t.foreground).child("Su cosa lavoriamo?"))
+          .child(div().text_size(12).child("Parti in Piano per farti proporre un piano, poi passa ad Auto per eseguirlo."))
+          .child(div().text_size(12).child(`Progetto: ${tilde(this.folder)}`))))
+        .children(items))
+      // Composer
+      .child(v_flex().flex_none().px(14).pt(8).pb(12).gap(8).border_t_1().border_color(t.border).bg(t.chrome)
+        .child(div().rounded(8).border_1().border_color(t[mode.color] ?? t.accent).bg(t.background).px(4).py(2)
+          .child(Textarea.new(this.input).w_full().text_size(13).text_color(t.foreground)))
+        .child(h_flex().gap(6).items_center()
+          .children(Object.entries(AGENTS).map(([k, a]) => this.pill("ag-" + k, t, a.name, this.agent === k, t.accent, () => { this.agent = k; }, allowed.includes(k) && !this.running, a.icon())))
+          .child(div().w(10))
+          .children(MODES.map((m) => this.pill("md-" + m.key, t, m.name, this.mode === m.key, t[m.color] ?? t.accent, () => { this.mode = m.key; })))
+          .child(div().flex_1().text_size(10.5).text_color(t.dim).pl(6).overflow_hidden().child(mode.hint + (allowed.length < 2 ? " · agenti limitati da .agents/config.json" : "")))
+          .child(this.dictPill(t))
+          .child(this.running
+            ? this.pill("stop", t, "Stop (Esc)", true, t.blocked, (cx) => this.stop(cx))
+            : this.pill("send", t, "Invia ⌘↵", true, t.accent, (cx) => this.send(cx))))
+        .child(this.statusRow(t)));
+  }
+
+  // ---- Dettatura locale (harness/dictate.mjs: ffmpeg + whisper.cpp, niente esce dal computer) ----
+  toggleDictation(cx) {
+    if (!this.dict) return this.startDictation(cx);
+    if (this.dict.status === "recording") return this.flagDictation("stop");
+  }
+  cancelDictation() { if (this.dict?.status === "recording") this.flagDictation("cancel"); }
+  flagDictation(name) {
+    const path = `${this.dictDir}/${name}`;
+    readTextFile(path).then((cur) => writeTextFile(path, "1", cur)).catch(() => {});
+  }
+  startDictation(cx) {
+    this.dict = { status: "starting", since: Date.now() };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await mkdir(this.dictDir, { recursive: true });
+        const statePath = `${this.dictDir}/state.json`;
+        await writeTextFile(statePath, JSON.stringify({ status: "starting", at: Date.now() }), await readTextFile(statePath));
+        const script = `${appHome()}/harness/dictate.mjs`;
+        const r = await exec("/bin/zsh", ["-lc", `nohup node ${shellQuote(script)} record ${shellQuote(this.dictDir)} >/dev/null 2>&1 &`]);
+        if (r.code !== 0) throw new Error(r.stderr || "avvio non riuscito");
+      } catch (e) {
+        this.dict = null;
+        notify({ title: "Dettatura non partita", body: String(e?.message ?? e), level: "error" });
+      }
+      cx.notify();
+    });
+  }
+  pollDictation(cx) {
+    this.dictPolling = true;
+    cx.spawn(async (cx) => {
+      try {
+        const s = JSON.parse((await readTextFile(`${this.dictDir}/state.json`)) ?? "{}");
+        if (s.status === "recording" || s.status === "transcribing") this.dict = { ...this.dict, status: s.status, since: s.since ?? this.dict.since };
+        else if (s.status === "done") {
+          this.dict = null;
+          const cur = this.input.value();
+          if (s.text) this.input.set_value(cur.trim() ? cur.replace(/\s*$/, " ") + s.text : s.text);
+          else notify({ title: "Non ho sentito niente", body: "La registrazione era vuota o silenziosa.", level: "warning", timeout: 4000 });
+          this.input.focus();
+        } else if (s.status === "cancelled") this.dict = null;
+        else if (s.status === "error") {
+          this.dict = null;
+          const missing = /whisper-cli|modello/i.test(s.error ?? "");
+          notify({ title: "Dettatura non riuscita", body: (s.error ?? "") + (missing ? " · vedi il README dell'harness, sezione Dettatura" : ""), level: "error", timeout: 10000 });
+        } else if (this.dict.status === "starting" && Date.now() - this.dict.since > 8000) {
+          this.dict = null;
+          notify({ title: "Dettatura non partita", body: "Il registratore non ha risposto.", level: "error" });
+        }
+      } catch {}
+      this.dictPolling = false;
+      cx.notify();
+    });
+  }
+  dictPill(t) {
+    const d = this.dict;
+    if (!d) return this.pill("dict", t, "Detta ⌘⇧M", false, t.accent, (cx) => this.toggleDictation(cx));
+    if (d.status === "recording") {
+      const secs = Math.max(0, Math.round((Date.now() - (d.since ?? Date.now())) / 1000));
+      return this.pill("dict", t, `● ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")} · Fine`, true, t.blocked, (cx) => this.toggleDictation(cx));
+    }
+    return this.pill("dict", t, d.status === "transcribing" ? "Trascrivo…" : "Avvio…", false, t.accent, () => {}, false);
+  }
+
+  // Branch del worktree · contesto della chat · quota Claude · token Gemini di oggi
+  statusRow(t) {
+    const bits = [];
+    if (this.wt) bits.push({ text: `worktree · ${this.wt.branch}`, hot: false });
+    const lastDone = [...this.events].reverse().find((e) => e.t === "done" && e.agent === this.agent && e.context);
+    if (lastDone) bits.push({ text: `contesto ${AGENTS[this.agent]?.name ?? ""} ${kTok(lastDone.context)}`, hot: false });
+    bits.push(...quotaLine(this.quota));
+    if (!bits.length) return div();
+    const row = h_flex().gap(10).items_center().text_size(10.5).overflow_hidden();
+    bits.forEach((b, i) => row.child(div().flex_none().text_color(b.hot ? t.blocked : t.dim).child((i ? "· " : "") + b.text)));
+    return row;
+  }
+}

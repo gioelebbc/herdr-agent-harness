@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Progetti",
+  "overlay": { "kind": "dialog", "width": 760, "height": 0.8 },
+  "palette": [
+    { "title": "Progetti: apri con Claude o Gemini", "command": "mod.open", "args": { "name": "progetti" }, "words": "projects claude gemini agy progetti" }
+  ]
+}

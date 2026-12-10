@@ -1,0 +1,8 @@
+{
+  "language": "it",
+  "device": "default",
+  "replace": {
+    "\\bgit hub\\b": "GitHub",
+    "\\bwork tree\\b": "worktree"
+  }
+}

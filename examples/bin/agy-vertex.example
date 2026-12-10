@@ -1,0 +1,8 @@
+#!/bin/zsh
+# Esempio: Antigravity CLI su Vertex AI con un progetto Google Cloud (invece dell'account Google).
+# Copialo in ~/.local/bin/agy-vertex, rendilo eseguibile e metti "run": ["agy-vertex"] in programs.json.
+export AGY_ADC_AUTH=true
+export GOOGLE_CLOUD_PROJECT=IL-TUO-PROGETTO-GCP
+export GOOGLE_CLOUD_QUOTA_PROJECT=IL-TUO-PROGETTO-GCP
+export GOOGLE_CLOUD_LOCATION=global
+exec agy "$@"

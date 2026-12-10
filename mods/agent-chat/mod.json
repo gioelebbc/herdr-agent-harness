@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Chat agente",
+  "palette": [
+    { "title": "Nuova chat con l'agente (progetto attuale)", "command": "agent-tasks.new-chat", "words": "chat claude gemini agente" }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "programs": {
+    "claude": { "name": "Claude Code", "run": ["claude"] },
+    "gemini": { "name": "Gemini (Antigravity CLI)", "run": ["agy"], "match": ["agy"] }
+  }
+}

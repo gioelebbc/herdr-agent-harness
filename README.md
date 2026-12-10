@@ -1,0 +1,110 @@
+# Herdr agent harness
+
+Un harness per lavorare con **Claude Code** e **Gemini (Antigravity CLI)** dentro [Herdr](https://herdr.dev), senza stare nel terminale: chat con scelta dell'agente e della modalità, task list e piani in Markdown condivisi tra i due agenti, PR e CI, cronologia delle sessioni, skill e MCP comuni, dettatura vocale locale.
+
+Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del cliente, legali, di costo) ma vuole lo stesso modo di lavorare ovunque.
+
+> Progetto personale, non affiliato a Herdr, Anthropic o Google.
+
+## Cosa c'è
+
+| | |
+|---|---|
+| **Progetti** (⌘O) | Elenco dei progetti; Invio apre una chat, ⇧Invio un terminale Claude, ⌘Invio un terminale Gemini. |
+| **Chat** | Claude o Gemini, modalità Piano / Modifiche / Auto (⇧Tab), ⌘Invio invia, Esc ferma. Se cambi agente a metà, il nuovo riceve il riassunto di quello che si è perso. Piani salvabili in `.agents/plans/`. |
+| **Colonna Task** (⌘⇧T) | Quattro viste: **Task** (kanban da `.agents/TASKS.md`), **Piani** (`.agents/plans/` e CHANGELOG), **PR** (PR aperte e CI con `gh`), **Cronologia** (sessioni Claude, Gemini e chat, anche nate nel terminale, da riprendere in chat o nel terminale). |
+| **Worktree per task** | "Chat in worktree" crea un branch `task/t-012-…` in un worktree e apre lì la chat: due agenti su due task senza pestarsi i piedi. |
+| **Avvisi e quota** | Suono e avviso quando un agente finisce o ha un piano da approvare; quota Claude (5h / 7 giorni) e token Gemini del giorno. |
+| **Skill e MCP** | Una sola fonte nel progetto: `.agents/skills/` (Gemini le legge da lì, Claude tramite link in `.claude/skills/`) e `.agents/mcp.json` (copiato in `.mcp.json` per Claude e in un plugin di progetto per Gemini). Niente nelle configurazioni globali. |
+| **Dettatura** (⌘⇧M nella chat) | ffmpeg registra, whisper.cpp trascrive sul tuo computer: l'audio non esce e viene cancellato subito. |
+
+### Regole condivise tra agenti
+
+"Installa harness" (dal pannello Task o dalla chat) aggiunge al progetto, senza sovrascrivere nulla:
+
+- `AGENTS.md` con un blocco di regole comuni (task list, piani, changelog, skill e MCP), aggiornabile;
+- `CLAUDE.md` che importa `AGENTS.md` (`@AGENTS.md`), così Claude e Gemini leggono le stesse regole;
+- `CHANGELOG.md`, `.agents/TASKS.md`, `.agents/plans/_template.md`;
+- `.agents/config.json`: `agents` limita gli agenti permessi nel progetto (es. `["gemini"]`), più agente e modalità di default.
+
+## Requisiti
+
+- [Herdr](https://herdr.dev) (testato con la 0.1.21 su macOS)
+- Node.js 18+
+- [Claude Code](https://claude.com/claude-code) (`claude`) e/o [Antigravity CLI](https://antigravity.google) (`agy`), con login fatto
+- Facoltativi: [GitHub CLI](https://cli.github.com) (`gh`) per la vista PR; `ffmpeg` e whisper.cpp per la dettatura; `sqlite3` (già su macOS) per la cronologia di Gemini
+
+## Installazione
+
+```sh
+git clone <questo repository> herdr-agent-harness
+cd herdr-agent-harness
+./install.sh
+```
+
+`install.sh` copia mod, script e layout nella cartella di Herdr (`~/.config/herdr-app`, o `$HERDR_APP_HOME`), salvando prima i file che sostituisce. Poi:
+
+1. aggiungi le scorciatoie di `examples/keys.snippet.json` in `~/.config/herdr-app/keys.json`;
+2. attiva il layout con la colonna Task: `herdr-app do layout.switch --name harness`;
+3. controlla `~/.config/herdr-app/programs.json`: i comandi con cui partono Claude e Gemini.
+
+### Comandi degli agenti
+
+Tutto legge `programs.json`. Di default Claude parte con `claude` e Gemini con `agy`.
+
+Gemini, tre modi:
+
+- **Account Google** (gratuito, Google AI Pro o Ultra): fai una volta `agy login` e lascia `"run": ["agy"]`. Il modello e la quota sono quelli del tuo piano.
+- **Vertex AI** con un tuo progetto Google Cloud: vedi `examples/bin/agy-vertex.example` e metti `"run": ["agy-vertex"]`.
+- Per scegliere un modello preciso: `"run": ["agy", "--model", "<modello>"]` (`agy models` li elenca).
+
+Per codice di clienti o aziendale controlla i termini di Google sull'uso dei dati del tipo di account che usi: un account personale non ha le stesse garanzie di Vertex.
+
+### Dettatura
+
+1. `ffmpeg` (macOS: `brew install ffmpeg`; Windows: `winget install Gyan.FFmpeg`).
+2. whisper.cpp: su macOS `brew install whisper-cpp`, oppure compilalo:
+   ```sh
+   git clone --depth 1 https://github.com/ggml-org/whisper.cpp ~/.local/share/whisper.cpp
+   cd ~/.local/share/whisper.cpp
+   cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON
+   cmake --build build -j --config Release --target whisper-cli
+   ```
+   Su Windows: `whisper-cli.exe` dalle release di whisper.cpp, in `%LOCALAPPDATA%\whisper.cpp\`.
+3. Il modello, in `~/.config/herdr-app/data/whisper/`:
+   ```sh
+   curl -L -o ~/.config/herdr-app/data/whisper/ggml-large-v3-turbo-q5_0.bin \
+     https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+   ```
+4. Controllo: `node ~/.config/herdr-app/harness/dictate.mjs check`.
+
+Opzioni in `dictation.json` (vedi `examples/dictation.json`): `device` (nome o indice del microfono), `language`, `prompt` (parole tecniche da riconoscere), `replace` (correzioni dopo la trascrizione), `whisper`, `model`, `maxSeconds`. Su macOS la prima volta il sistema chiede il permesso del microfono per Herdr.
+
+## Come funziona
+
+- **`harness/runner.mjs`**: un turno di chat. Lancia `claude -p --output-format stream-json` o `agy -p --output-format stream-json` in background e scrive eventi semplici (`events.jsonl`) che la chat legge. Modalità: Piano → `plan`, Modifiche → `acceptEdits` / `accept-edits`, Auto → `auto`.
+  Senza terminale nessuno può approvare un permesso: fuori da Piano il runner autorizza solo gli MCP del progetto, per quella sessione (`--allowedTools` per Claude, `--settings` per Gemini).
+- **`harness/init-project.mjs`**: installa i file condivisi in un progetto.
+- **`harness/sessions.mjs`**: cronologia; legge solo inizio e fine dei file di sessione.
+- **`harness/agents-setup.mjs`**: skill e MCP condivisi (scan, condivisione, allineamento).
+- **`harness/dictate.mjs`**: registra e trascrive.
+- **`mods/`**: le interfacce in Herdr (`agent-chat`, `agent-tasks`, `agent-setup`, `plan-view`, `progetti`).
+- **`layouts/harness.json`**: il layout `main` di Herdr con la colonna Task a destra.
+
+I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config/herdr-app/data/` e non sono nel repository.
+
+## Limiti noti
+
+- In modalità Modifiche gli agenti non possono lanciare comandi (test, lint): non c'è un terminale per approvarli. Auto li lancia tutti.
+- Il limite di agenti di `.agents/config.json` vale per chat e pannelli, non per il menu "+" di Herdr.
+- La quota Claude si aggiorna solo quando gira una chat.
+- Pensato e provato su macOS: gli script usano `/bin/zsh`. `dictate.mjs` supporta Windows (dshow) ma il resto non è stato provato lì.
+- Testi dell'interfaccia in italiano.
+
+## Aggiornare il repository dalla tua configurazione
+
+Se modifichi i file direttamente in `~/.config/herdr-app`, `./export.sh` li riporta qui. Metti in `.export-blocklist` (escluso da git) le parole che non devono finire online, es. il nome della tua azienda: se compaiono, lo script si ferma.
+
+## Licenza e attribuzioni
+
+`layouts/harness.json` deriva dal layout `main` di Herdr, distribuito con licenza Apache 2.0. Le icone degli agenti e i mod di sistema usati dall'interfaccia sono quelli di Herdr e non sono inclusi qui.

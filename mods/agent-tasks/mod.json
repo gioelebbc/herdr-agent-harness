@@ -1,0 +1,26 @@
+{
+  "place": "none",
+  "title": "Task",
+  "palette": [
+    {
+      "title": "Task / Piani: cambia vista nel pannello Task",
+      "command": "agent-tasks.plans",
+      "words": "piani plans changelog task"
+    },
+    {
+      "title": "PR e CI del progetto (pannello Task)",
+      "command": "agent-tasks.prs",
+      "words": "pr pull request ci github checks"
+    },
+    {
+      "title": "Cronologia sessioni del progetto (Claude, Gemini, chat)",
+      "command": "agent-tasks.history",
+      "words": "cronologia storia sessioni history resume riprendi claude gemini"
+    },
+    {
+      "title": "Skill e MCP condivisi tra Claude e Gemini (progetto attuale)",
+      "command": "agent-tasks.setup",
+      "words": "skill mcp agenti condivisi claude gemini plugin"
+    }
+  ]
+}
