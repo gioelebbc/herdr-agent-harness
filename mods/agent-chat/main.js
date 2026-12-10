@@ -285,7 +285,9 @@ export default class AgentChat extends View {
       const firstUser = this.events.find((e) => e.t === "user")?.text ?? "piano";
       const base = `${this.folder}/.agents/plans/${today()}-${slug(firstUser.split("\n")[0])}`;
       try {
-        await mkdir(`${this.folder}/.agents/plans`, { recursive: true });
+        // mkdir di fs/promises scrive solo dentro la cartella di Herdr: per i progetti uso il comando.
+        const made = await exec("/bin/mkdir", ["-p", `${this.folder}/.agents/plans`]);
+        if (made.code !== 0) throw new Error(made.stderr.trim() || "cartella .agents/plans non creata");
         let path = `${base}.md`;
         for (let n = 2; (await readTextFile(path)) !== null; n++) path = `${base}-${n}.md`;
         await writeTextFile(path, text.trim() + "\n", null);
