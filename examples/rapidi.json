@@ -1,0 +1,9 @@
+{
+  "project": "~/Progetti/mio-progetto",
+  "loopctl": "~/Progetti/request-loop/scripts/loopctl.py",
+  "dashboardPort": 5399,
+  "dashboardLabel": "com.request-loop.dashboard",
+  "nightlyLabel": "com.request-loop.nightly.mio-progetto",
+  "dashboardApp": "~/Applications/Revisione.app",
+  "dev": { "run": ["make", "dev"], "url": "http://localhost:5173" }
+}

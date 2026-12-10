@@ -16,6 +16,8 @@ Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del clien
 | **Worktree per task** | "Chat in worktree" crea un branch `task/t-012-…` in un worktree e apre lì la chat: due agenti su due task senza pestarsi i piedi. |
 | **Avvisi e quota** | Suono e avviso quando un agente finisce o ha un piano da approvare; quota Claude (5h / 7 giorni) e token Gemini del giorno. |
 | **Skill e MCP** | Una sola fonte nel progetto: `.agents/skills/` (Gemini le legge da lì, Claude tramite link in `.claude/skills/`) e `.agents/mcp.json` (copiato in `.mcp.json` per Claude e in un plugin di progetto per Gemini). Niente nelle configurazioni globali. |
+| **Comandi rapidi** (⌘⇧K) | Stato e pulsanti per i servizi locali: dashboard di revisione, giro di request-loop, account di Claude Swap, Docker, ambiente di sviluppo. Solo macOS. |
+| **Revisione** (⌘⇧R) | Le richieste di request-loop da provare o da rilasciare; se la dashboard è spenta la accende prima di aprirla. |
 | **Dettatura** (⌘⇧M nella chat) | ffmpeg registra, whisper.cpp trascrive sul tuo computer: l'audio non esce e viene cancellato subito. |
 
 ### Regole condivise tra agenti
@@ -60,6 +62,10 @@ Gemini, tre modi:
 
 Per codice di clienti o aziendale controlla i termini di Google sull'uso dei dati del tipo di account che usi: un account personale non ha le stesse garanzie di Vertex.
 
+### Comandi rapidi e Revisione
+
+Si configurano in `~/.config/herdr-app/rapidi.json` (vedi `examples/rapidi.json`): cartella del progetto, `loopctl.py` di request-loop, porta ed etichette launchd, comando dell'ambiente di sviluppo. La riga di Claude Swap compare solo se c'è `cswap`. La logica è in `harness/servizi.mjs`, usabile anche dal terminale (`node servizi.mjs status`). Durante un rilascio il riavvio della dashboard viene rifiutato.
+
 ### Dettatura
 
 1. `ffmpeg` (macOS: `brew install ffmpeg`; Windows: `winget install Gyan.FFmpeg`).
@@ -96,6 +102,7 @@ I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config
 ## Limiti noti
 
 - In modalità Modifiche gli agenti non possono lanciare comandi (test, lint): non c'è un terminale per approvarli. Auto li lancia tutti.
+- Con alcuni account Google la modalità Auto di Gemini non è disponibile: in chat non può lanciare comandi, salvo quelli permessi con `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
 - Il limite di agenti di `.agents/config.json` vale per chat e pannelli, non per il menu "+" di Herdr.
 - La quota Claude si aggiorna solo quando gira una chat.
 - Pensato e provato su macOS: gli script usano `/bin/zsh`. `dictate.mjs` supporta Windows (dshow) ma il resto non è stato provato lì.

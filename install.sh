@@ -6,7 +6,7 @@ set -eu
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
-MODS="agent-chat agent-tasks agent-setup plan-view progetti"
+MODS="agent-chat agent-tasks agent-setup plan-view progetti rapidi revisione"
 
 if [ ! -d "$DEST" ]; then
   echo "Non trovo la cartella di Herdr ($DEST). Apri Herdr almeno una volta, o imposta HERDR_APP_HOME." >&2
@@ -30,7 +30,7 @@ cp -R "$SRC/harness/template" "$DEST/harness/"
 cp "$SRC/layouts/harness.json" "$DEST/layouts/harness.json"
 
 # Configurazione personale: solo se manca, non tocca la tua.
-for f in programs.json progetti.json dictation.json; do
+for f in programs.json progetti.json dictation.json rapidi.json; do
   [ -e "$DEST/$f" ] || cp "$SRC/examples/$f" "$DEST/$f"
 done
 

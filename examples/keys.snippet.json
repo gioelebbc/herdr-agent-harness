@@ -1,6 +1,8 @@
 {
   "global": {
     "cmd-o": "mod.open:progetti",
-    "cmd-shift-t": "layout.toggle:tasks"
+    "cmd-shift-t": "layout.toggle:tasks",
+    "cmd-shift-k": "mod.open:rapidi",
+    "cmd-shift-r": "mod.open:revisione"
   }
 }

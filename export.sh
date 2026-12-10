@@ -6,7 +6,7 @@ set -eu
 
 SRC="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 REPO="$(cd "$(dirname "$0")" && pwd)"
-MODS="agent-chat agent-tasks agent-setup plan-view progetti"
+MODS="agent-chat agent-tasks agent-setup plan-view progetti rapidi revisione"
 
 for m in $MODS; do
   mkdir -p "$REPO/mods/$m"

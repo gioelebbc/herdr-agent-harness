@@ -157,6 +157,9 @@ function onGemini(m) {
     if (!sawText && !live.trim() && r.response) { live = r.response; sawText = true; }
     endText();
     if (geminiPlanFile && fs.existsSync(geminiPlanFile)) emit({ t: "plan", text: fs.readFileSync(geminiPlanFile, "utf8") });
+    // Permesso negato e nessuna risposta: senza questo la chat resterebbe vuota.
+    const denied = [...new Set((r.denied_actions ?? []).map((a) => a.display_name ?? a.action))];
+    if (denied.length && !sawText) emit({ t: "error", text: `Gemini si è fermato: permesso negato per ${denied.join(", ")}. In chat nessuno può approvarlo: aggiungi una regola "allow" in ~/.gemini/antigravity-cli/settings.json, oppure usa Gemini nel terminale.` });
     const ok = r.status === "SUCCESS";
     if (!ok) emit({ t: "error", text: clip(r.error ?? r.status ?? "Errore", 2000) });
     const today = new Date().toISOString().slice(0, 10);

@@ -1,0 +1,5 @@
+{
+  "agents": ["claude", "gemini"],
+  "defaultAgent": "claude",
+  "defaultMode": "plan"
+}

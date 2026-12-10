@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Revisione",
+  "overlay": { "kind": "dialog", "width": 620, "height": 0.6 },
+  "palette": [
+    { "title": "Revisione: richieste da provare e rilasciare", "command": "mod.open", "args": { "name": "revisione" }, "words": "revisione dashboard segnalazioni richieste accetta rilascia request-loop" }
+  ]
+}
