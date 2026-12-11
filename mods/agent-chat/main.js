@@ -53,6 +53,29 @@ async function openLink(url, baseDir, folder, cx) {
 // condivisi col team in .agents/config.json "repos" (meglio relativi, es. "../gaica-backend").
 const REPOS_FILE = () => `${appHome()}/repos.json`;
 const PANES = "agent-chat.panes"; // pane id -> chat id, per ritrovare la propria pane
+// Menzioni @file. Il pannello Files chiede di citare un file scrivendo qui { path, at, done }.
+const MENTION_REQ = "agent-chat.mention";
+// Elenco dei file di una cartella: git (tracciati + nuovi, senza gli ignorati) o find senza le cartelle pesanti.
+const MENTION_LIST = 'd="$1"; if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then git -C "$d" ls-files -co --exclude-standard; '
+  + 'else cd "$d" && find . \\( -name node_modules -o -name .git -o -name .venv -o -name dist -o -name build -o -name .next -o -name __pycache__ -o -name .pytest_cache -o -name .mypy_cache -o -name .cache -o -name target \\) -prune -o -type f -print | sed "s|^\\./||"; fi 2>/dev/null | head -20000';
+const MENTION_RE = /(^|[\s(])@(?:"([^"]+)"|([^\s@"]+))/g;
+const mentionItem = (root, rel, dir) => {
+  const ins = root.prefix + rel;
+  return { ins, abs: root.dir + "/" + rel.replace(/\/$/, ""), name: baseName(rel), lower: ins.toLowerCase(), dir };
+};
+const subseq = (q, s) => { let i = 0; for (const c of s) if (c === q[i] && ++i === q.length) return true; return !q.length; };
+// Nome che inizia con la ricerca, poi nome che la contiene, poi percorso, poi lettere in ordine.
+function matchMentions(list, query) {
+  const q = query.toLowerCase(), out = [];
+  for (const it of list) {
+    const name = it.name.toLowerCase();
+    const s = !q ? (it.ins.replace(/\/$/, "").includes("/") ? 2 : 1)
+      : name.startsWith(q) ? 0 : name.includes(q) ? 1 : it.lower.includes(q) ? 2 : subseq(q, it.lower) ? 3 : -1;
+    if (s >= 0) out.push([s, it]);
+  }
+  out.sort((a, b) => a[0] - b[0] || a[1].ins.length - b[1].ins.length || a[1].ins.localeCompare(b[1].ins));
+  return out.slice(0, 8).map((x) => x[1]);
+}
 
 // Se folder è un worktree git, la task list condivisa vive nel checkout principale.
 async function worktreeInfo(folder) {
@@ -90,6 +113,9 @@ export default class AgentChat extends View {
     this.input = TextareaState.new({ placeholder: "Scrivi all'agente…  (⌘Invio invia · ⇧Tab cambia modalità)", value: p.draft ?? "" });
     this.input.set_auto_grow(2, 12);
     this.input.on("submit", (_e, cx) => this.send(cx));
+    this.input.on("change", (_e, cx) => this.updateMention(cx));
+    this.mention = null; // { start, query, sel, items } mentre si scrive @…
+    this.openedAt = Date.now();
     this.input.focus();
     cx.timer.after(300, () => this.input.focus());
     this.scroll = ScrollHandle.new();
@@ -148,7 +174,7 @@ export default class AgentChat extends View {
     });
     this.claimPane();
     cx.timer.every(1500, () => this.claimPane());
-    cx.timer.every(250, (cx) => { if (this.dict && !this.dictPolling) this.pollDictation(cx); });
+    cx.timer.every(250, (cx) => { if (this.dict && !this.dictPolling) this.pollDictation(cx); this.takeMentionRequest(cx); });
     cx.timer.every(450, (cx) => {
       if (!this.running || this.refreshing) return;
       cx.spawn(async (cx) => { await this.refresh(); cx.notify(); });
@@ -274,9 +300,11 @@ export default class AgentChat extends View {
         const wtNote = this.wt && !session
           ? `Nota: lavori nel worktree ${this.wt.top} (branch ${this.wt.branch}). La task list condivisa è ${this.wt.main}/.agents/TASKS.md: aggiorna lo stato del task lì, non nel worktree. Le regole comuni sono in ${this.wt.main}/AGENTS.md (leggile se nel worktree mancano). Piani in .agents/plans/ e voci di CHANGELOG.md invece vanno nel worktree: fanno parte del branch.\n\n`
           : "";
+        const cited = await this.mentionedPaths(text);
+        const request = cited.length ? `${text}\n\n(File e cartelle citati con @, percorsi completi: ${cited.join(", ")})` : text;
         const prompt = repoNote + wtNote + (context
-          ? `Contesto: in questa chat lavori insieme a un altro agente sullo stesso progetto. Ecco cosa è successo dopo il tuo ultimo intervento:\n\n${context}\n\n---\n\nNuova richiesta dell'utente:\n${text}`
-          : text);
+          ? `Contesto: in questa chat lavori insieme a un altro agente sullo stesso progetto. Ecco cosa è successo dopo il tuo ultimo intervento:\n\n${context}\n\n---\n\nNuova richiesta dell'utente:\n${request}`
+          : request);
         const eventsPath = `${this.dir}/events.jsonl`;
         const cur = await readTextFile(eventsPath);
         await writeTextFile(eventsPath, (cur ?? "") + JSON.stringify({ t: "user", text, agent, mode, at: Date.now() }) + "\n", cur);
@@ -521,6 +549,122 @@ export default class AgentChat extends View {
       .on_link_click((url, cx) => { openLink(url, this.folder, this.projectRoot(), cx); });
   }
 
+  // ---- Menzioni @file: elenco dei file del progetto e dei repo collegati ----
+  async loadFileIndex(force) {
+    const roots = [{ dir: this.folder, prefix: "" }, ...this.repos.filter((r) => r.ok).map((r) => ({ dir: r.path, prefix: baseName(r.path) + "/" }))];
+    const key = roots.map((r) => r.dir).join("\n");
+    if (!force && this.fileIndex?.key === key && Date.now() - this.fileIndex.at < 30000) return;
+    if (this.fileIndexLoading) return;
+    this.fileIndexLoading = true;
+    try {
+      const list = [];
+      for (const r of roots) {
+        const out = await exec("/bin/sh", ["-c", MENTION_LIST, "elenco", r.dir]).catch(() => null);
+        const files = (out?.stdout ?? "").split("\n").filter(Boolean), dirs = new Set();
+        for (const f of files) {
+          for (let i = f.lastIndexOf("/"); i > 0; ) { const d = f.slice(0, i); if (dirs.has(d)) break; dirs.add(d); i = d.lastIndexOf("/"); }
+        }
+        for (const d of dirs) list.push(mentionItem(r, d + "/", true));
+        for (const f of files) list.push(mentionItem(r, f, false));
+      }
+      this.fileIndex = { key, at: Date.now(), list };
+    } finally { this.fileIndexLoading = false; }
+  }
+
+  updateMention(cx) {
+    const v = this.input.value(), r = this.input.selected_range();
+    const m = r.start === r.end ? v.slice(0, r.start).match(/(^|[\s(])@([^\s@"]*)$/) : null;
+    if (!m) { if (this.mention) { this.mention = null; cx.notify(); } return; }
+    const query = m[2], prev = this.mention;
+    this.mention = { start: r.start - query.length - 1, query, sel: prev?.query === query ? prev.sel : 0,
+      items: this.fileIndex ? matchMentions(this.fileIndex.list, query) : [] };
+    if (!this.fileIndex || Date.now() - this.fileIndex.at > 30000) {
+      cx.spawn(async (cx) => {
+        await this.loadRepos();
+        await this.loadFileIndex();
+        if (this.mention) this.mention.items = matchMentions(this.fileIndex?.list ?? [], this.mention.query);
+        cx.notify();
+      });
+    }
+    cx.notify();
+  }
+
+  // Tasti mentre l'elenco è aperto: frecce, Invio/Tab inseriscono, Esc chiude. true = gestito.
+  mentionKey(e, cx) {
+    const m = this.mention, n = m.items.length, mods = e.modifiers;
+    if (e.key === "escape") { this.mention = null; }
+    else if (!n || mods.platform || mods.control || mods.alt) return false;
+    else if (e.key === "down") m.sel = (m.sel + 1) % n;
+    else if (e.key === "up") m.sel = (m.sel - 1 + n) % n;
+    else if ((e.key === "enter" || e.key === "tab") && !mods.shift) this.acceptMention(m.items[m.sel], cx);
+    else return false;
+    cx.stop_propagation();
+    cx.notify();
+    return true;
+  }
+
+  acceptMention(item, cx) {
+    const m = this.mention;
+    if (!m || !item) return;
+    const end = this.input.selected_range().end;
+    const ins = /\s/.test(item.ins) ? `@"${item.ins}"` : "@" + item.ins;
+    this.input.set_selected_range({ start: m.start, end });
+    this.input.replace(ins + (item.dir && !ins.endsWith('"') ? "" : " "));
+    this.mention = null;
+    this.input.focus();
+    if (item.dir) this.updateMention(cx); // su una cartella l'elenco continua dentro di lei
+    cx.notify();
+  }
+
+  mentionList(t) {
+    const m = this.mention;
+    const box = v_flex().id("mention-list").rounded(8).border_1().border_color(t.border).bg(t.surface).py(4);
+    if (!m.items.length) return box.child(div().px(10).py(5).text_size(12).text_color(t.dim)
+      .child(!this.fileIndex ? "Cerco i file del progetto…" : `Nessun file trovato per "${m.query}"`));
+    return box
+      .children(m.items.map((it, i) => h_flex().id("mn-" + i).px(10).py(4).gap(10).items_center().cursor_pointer()
+        .when(i === m.sel, (el) => el.bg(t.selected ?? t.hover))
+        .hover((st) => st.bg(t.hover))
+        .on_click((_e, cx) => { this.acceptMention(it, cx); })
+        .child(div().flex_none().text_size(12.5).text_color(t.foreground).child(it.name + (it.dir ? "/" : "")))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(it.ins.replace(/\/$/, "").replace(/\/?[^/]*$/, "")))))
+      .child(div().px(10).pt(3).text_size(10.5).text_color(t.dim).child("↑↓ scegli · Invio o Tab inserisce · Esc chiude"));
+  }
+
+  // Percorsi completi dei file citati con @ nel messaggio (solo quelli che esistono).
+  async mentionedPaths(text) {
+    const found = [];
+    for (const m of text.matchAll(MENTION_RE)) {
+      const raw = m[2] ?? m[3].replace(/[.,;:!?)\]]+$/, "");
+      const hit = this.fileIndex?.list.find((it) => it.ins === raw || it.ins === raw + "/");
+      const p = hit ? hit.abs : resolvePath(this.folder, expand(raw));
+      if (!found.includes(p)) found.push(p);
+    }
+    if (!found.length) return [];
+    const r = await exec("/bin/sh", ["-c", 'for p in "$@"; do [ -e "$p" ] && printf "%s\\n" "$p"; done; true', "esiste", ...found]).catch(() => null);
+    return (r?.stdout ?? "").split("\n").filter(Boolean);
+  }
+
+  // Il pannello Files ha chiesto "Cita in chat": il testo va in fondo alla bozza della chat di questo progetto.
+  takeMentionRequest(cx) {
+    const req = shared(MENTION_REQ);
+    if (!req || req.done || req.at < this.openedAt || Date.now() - req.at > 10000) return;
+    const roots = [this.folder, this.projectRoot(), ...this.repos.filter((r) => r.ok).map((r) => r.path)];
+    const root = roots.find((d) => req.path === d || req.path.startsWith(d + "/"));
+    if (!root) return;
+    setShared(MENTION_REQ, { ...req, done: true });
+    const rel = req.path.slice(root.length + 1);
+    const repo = this.repos.find((r) => r.path === root);
+    const ins = (repo ? baseName(root) + "/" : "") + (rel || ".") + (req.dir ? "/" : "");
+    const token = /\s/.test(ins) ? `@"${ins}"` : "@" + ins;
+    const cur = this.input.value();
+    this.input.set_selected_range({ start: cur.length, end: cur.length });
+    this.input.replace((cur && !/\s$/.test(cur) ? " " : "") + token + " ");
+    this.input.focus();
+    notify({ title: "Citato nella chat", body: token, timeout: 2500 });
+    cx.notify();
+  }
+
   smallButton(id, t, label, onClick) {
     return div().id(id).px(7).py(2).rounded(5).text_size(10.5).text_color(t.dim).border_1().border_color(t.border)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -561,6 +705,7 @@ export default class AgentChat extends View {
 
     return v_flex().id("agent-chat").size_full().bg(t.background).text_size(13)
       .on_key_down((e, cx) => {
+        if (this.mention && this.mentionKey(e, cx)) return;
         if (e.key === "tab" && e.modifiers.shift) { this.cycleMode(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "enter" && e.modifiers.platform) { this.send(cx); cx.stop_propagation(); }
         else if (e.key === "escape" && this.dict?.status === "recording") { this.cancelDictation(); cx.stop_propagation(); cx.notify(); }
@@ -592,6 +737,7 @@ export default class AgentChat extends View {
         .children(items))
       // Composer
       .child(v_flex().flex_none().px(14).pt(8).pb(12).gap(8).border_t_1().border_color(t.border).bg(t.chrome)
+        .when(Boolean(this.mention), (el) => el.child(this.mentionList(t)))
         .child(div().rounded(8).border_1().border_color(t[mode.color] ?? t.accent).bg(t.background).px(4).py(2)
           .child(Textarea.new(this.input).w_full().text_size(13).text_color(t.foreground)))
         .child(h_flex().gap(6).items_center()

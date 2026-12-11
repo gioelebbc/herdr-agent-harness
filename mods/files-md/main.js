@@ -1,11 +1,12 @@
 // Copia di "files" di Herdr (harness): i .md si leggono formattati, con link cliccabili e
 // "Apri" per il lettore in una tab (mod plan-view). In più: "+ Carica" e il trascinamento di file
 // e cartelle dal Finder, che li copiano nel progetto (su una cartella dell'albero: dentro quella).
+// Tasto destro su una riga: copia percorso / relativo, cita in chat (@), Finder, apri, rinomina, cestino.
 // Il resto è come l'originale.
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, run, notify, home, pickFiles } from "herdr";
+import { v_flex, h_flex, Editor, EditorState, TextView, InputState, Input } from "gpui-base";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, run, notify, home, pickFiles, setShared } from "herdr";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -182,6 +183,7 @@ export default class Files extends View {
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
       this.pending = new Set(); this.marks = {}; this.show(null); this.error = null; this.limited = false;
+      this.openMenu(null);
       this.loading = false;
       if (saved?.file) this.show(saved.file, cx);
     }
@@ -294,10 +296,13 @@ export default class Files extends View {
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
         .on_drop((e, cx) => { cx.stop_propagation(); this.dropAt = Date.now(); this.upload(e.paths, entry.dir ? path : prefix, cx); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMenu(this.menu?.path === path ? null : { path, dir: entry.dir }); cx.notify(); })
+        .when(this.menu?.path === path, el => el.bg(t.hover))
         .child(entry.dir ? svg(`mods/files-md/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files-md/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
         .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
+      if (this.menu?.path === path) out.push(this.menuStrip(depth, t));
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }
     return out;
@@ -330,6 +335,77 @@ export default class Files extends View {
     if (paths?.length) this.upload(paths, "", cx);
   }
 
+  // ---- Menu del tasto destro (una striscia di azioni sotto la riga) ----
+  openMenu(menu) {
+    this.menu = menu;
+    this.renameInput?.release(); this.renameInput = null; this.confirmTrash = false;
+  }
+
+  menuAction(action, cx) {
+    const { path, dir } = this.menu, abs = under(this.root, path);
+    const done = (title, body) => notify({ title, body, timeout: 2500 });
+    if (action === "abs") { cx.write_to_clipboard(abs); done("Percorso copiato", abs); }
+    else if (action === "rel") { cx.write_to_clipboard(path); done("Percorso relativo copiato", path); }
+    else if (action === "chat") { setShared("agent-chat.mention", { path: abs, dir, at: Date.now(), done: false }); }
+    else if (action === "finder") exec("/usr/bin/open", ["-R", abs]);
+    else if (action === "open") exec("/usr/bin/open", [abs]);
+    else if (action === "rename") {
+      this.renameInput = InputState.new({ value: path.split("/").pop() });
+      this.renameInput.on("submit", (_e, cx) => this.rename(cx));
+      this.renameInput.focus();
+      cx.notify();
+      return;
+    } else if (action === "trash") {
+      if (!this.confirmTrash) { this.confirmTrash = true; cx.notify(); return; }
+      const context = this.context;
+      cx.spawn(async cx => {
+        const r = await exec("/bin/sh", ["-c", 'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$1"; else mv "$1" "$HOME/.Trash/"; fi', "cestino", abs]).catch(e => ({ code: 1, stderr: String(e) }));
+        if (r.code === 0) done("Spostato nel Cestino", path); else notify({ title: "Non spostato nel Cestino", body: r.stderr, level: "error", timeout: 6000 });
+        if (this.current(context)) { context.dirtyAt = Date.now() + 1; context.catchUp = true; this.refreshIfDue(cx); }
+        cx.notify();
+      });
+    }
+    this.openMenu(null);
+    cx.notify();
+  }
+
+  rename(cx) {
+    const name = this.renameInput?.value().trim(), { path } = this.menu ?? {};
+    if (!path) return;
+    if (!name || name.includes("/") || name === path.split("/").pop()) { this.openMenu(null); cx.notify(); return; }
+    const from = under(this.root, path), parent = path.includes("/") ? dirOf(path) : "", to = parent ? under(this.root, `${parent}/${name}`) : under(this.root, name);
+    const context = this.context;
+    cx.spawn(async cx => {
+      const r = await exec("/bin/sh", ["-c", 'if [ -e "$2" ] || [ -L "$2" ]; then echo "Esiste già un elemento con questo nome" >&2; exit 1; fi; mv "$1" "$2"', "rinomina", from, to]).catch(e => ({ code: 1, stderr: String(e) }));
+      if (r.code !== 0) { notify({ title: "Non rinominato", body: r.stderr.trim(), level: "error", timeout: 5000 }); cx.notify(); return; }
+      if (this.file === path) this.show(null);
+      this.openMenu(null);
+      if (this.current(context)) { context.dirtyAt = Date.now() + 1; context.catchUp = true; this.refreshIfDue(cx); }
+      cx.notify();
+    });
+  }
+
+  menuStrip(depth, t) {
+    const { dir } = this.menu, btn = (id, label, danger) => div().id("fm-" + id).flex_none().px(7).py(2).rounded(5).text_size(11)
+      .text_color(danger ? t.ansi1 : t.dim).border_1().border_color(danger ? t.ansi1 : t.border).cursor_pointer()
+      .hover(st => st.bg(t.hover).text_color(danger ? t.ansi1 : t.foreground))
+      .on_click((_e, cx) => { cx.stop_propagation(); this.menuAction(id, cx); }).child(label);
+    if (this.renameInput) return h_flex().id("files-menu").flex_none().pl(8 + depth * 18 + 19).pr(8).py(4).gap(6).items_center()
+      .child(div().flex_1().min_w(0).child(Input.new(this.renameInput)))
+      .child(div().id("fm-ok").flex_none().px(7).py(2).rounded(5).text_size(11).text_color(t.foreground).border_1().border_color(t.border).cursor_pointer()
+        .on_click((_e, cx) => { cx.stop_propagation(); this.rename(cx); }).child("Rinomina"))
+      .child(div().id("fm-cancel").flex_none().px(7).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer()
+        .on_click((_e, cx) => { cx.stop_propagation(); this.openMenu(null); cx.notify(); }).child("Annulla"));
+    return h_flex().id("files-menu").flex_none().flex_wrap().pl(8 + depth * 18 + 19).pr(8).py(4).gap(5).items_center()
+      .child(btn("abs", "Copia percorso"))
+      .child(btn("rel", "Copia relativo"))
+      .child(btn("chat", "@ Cita in chat"))
+      .child(btn("finder", "Mostra nel Finder"))
+      .when(!dir, el => el.child(btn("open", "Apri con l'app")))
+      .child(btn("rename", "Rinomina"))
+      .child(btn("trash", this.confirmTrash ? "Sicuro? Clicca di nuovo" : "Sposta nel Cestino", true));
+  }
+
   headBtn(id, t, label, onClick) {
     return div().id(id).flex_none().px(7).py(2).rounded(5).text_size(11).text_color(t.dim).border_1().border_color(t.border)
       .cursor_pointer().hover(st => st.bg(t.hover).text_color(t.foreground))
@@ -358,7 +434,7 @@ export default class Files extends View {
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))
         .when(Boolean(this.entries.get("")?.length) && !this.on, el => el.child(div().px(8).pt(10).pb(6).text_size(11).text_color(t.dim)
-          .child("Trascina qui file o cartelle per copiarli nel progetto (su una cartella: dentro quella)")))))
+          .child("Trascina qui file o cartelle per copiarli nel progetto · tasto destro su un file: copia percorso, @ cita in chat, rinomina…")))))
       .when(Boolean(this.file), el => el.child(this.mdText !== null && !this.mdSource
         ? v_flex().id("files-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).text_size(13)
           .child(TextView.markdown("files-md-text", this.mdText || "_Vuoto._").selectable(true)
