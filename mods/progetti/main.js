@@ -3,10 +3,11 @@
 // Elenco: ~/.config/herdr-app/progetti.json ("roots" = cartelle da scansionare,
 // "projects" = cartelle singole). Scrivi per filtrare, ↑/↓, Invio = Claude,
 // Shift+Invio = Gemini, Cmd+Invio = entrambi, Esc chiude.
+// "Nuovo progetto": crea la cartella (in una cartella radice), git init, installa l'harness e apre una chat.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, home, appHome, readTextFile, writeTextFile, pickFolder, spaces, run, theme, props, closeOverlay, shared, setShared, notify } from "herdr";
+import { exec, home, appHome, readTextFile, writeTextFile, pickFolder, spaces, run, theme, props, closeOverlay, shared, setShared, notify, nextCommand } from "herdr";
 
 const RECENT = "progetti.recent";
 // Comandi di default; programs.json li sovrascrive (es. un wrapper per Gemini su Vertex).
@@ -32,7 +33,20 @@ export default class Progetti extends View {
     this.input.on("submit", () => this.launch(this.rows()[this.at], "chat"));
     this.input.focus();
     cx.timer.after(400, () => this.input.focus());
+    // Nuovo progetto: null oppure { parent, git, harness, busy, error }
+    this.creating = null;
+    this.nameInput = InputState.new({ placeholder: "nome-del-progetto" });
+    this.nameInput.on("submit", (_e, cx) => this.create(cx));
+    this.nameInput.on("change", (_e, cx) => { if (this.creating) this.creating.error = null; cx.notify(); });
     this.load(cx);
+    // herdr-app do progetti.new: apre direttamente il modulo "Nuovo progetto" (con ⌘O aperto).
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "new") this.startNew(cx);
+        cx.notify();
+      }
+    });
   }
 
   configPath() { return appHome() + "/progetti.json"; }
@@ -87,6 +101,85 @@ export default class Progetti extends View {
   spaceFor(path) { return spaces().find((s) => !s.machine && s.folder === path); }
 
   close() { closeOverlay(props().overlay); }
+
+  startNew(cx) {
+    cx.spawn(async (cx) => {
+      let parent = home() + "/Progetti";
+      try { const { config } = await this.readConfig(); if (config.roots?.length) parent = expand(config.roots[0]); } catch {}
+      this.creating = { parent, git: true, harness: true, busy: false, error: null };
+      this.nameInput.set_value(this.filter.trim());
+      this.nameInput.focus();
+      cx.notify();
+    });
+  }
+
+  pickParent(cx) {
+    cx.spawn(async (cx) => {
+      const folder = await pickFolder({ prompt: "Scegli" });
+      if (folder && this.creating) { this.creating.parent = folder; this.creating.error = null; }
+      this.nameInput.focus();
+      cx.notify();
+    });
+  }
+
+  create(cx) {
+    const c = this.creating;
+    if (!c || c.busy) return;
+    const name = this.nameInput.value().trim();
+    if (!name || name.includes("/") || name.startsWith(".")) { c.error = "Scrivi un nome valido (senza / e senza punto iniziale)."; cx.notify(); return; }
+    const path = `${c.parent.replace(/\/+$/, "")}/${name}`;
+    c.busy = true; c.error = null; cx.notify();
+    cx.spawn(async (cx) => {
+      const fail = (msg) => { c.busy = false; c.error = msg; cx.notify(); };
+      try {
+        const ex = await exec("/bin/sh", ["-c", '[ -e "$1" ] && echo si || echo no', "sh", path]);
+        if (ex.stdout.trim() === "si") return fail(`Esiste già: ${tilde(path)}`);
+        const mk = await exec("/bin/mkdir", ["-p", path]);
+        if (mk.code !== 0) return fail(mk.stderr.trim() || "Non riesco a creare la cartella.");
+        if (c.git) {
+          const g = await exec("/bin/zsh", ["-lc", "git init -q -b main"], { cwd: path });
+          if (g.code !== 0) return fail("git init non riuscito: " + (g.stderr.trim() || g.code));
+        }
+        if (c.harness) {
+          const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+          const h = await exec("/bin/zsh", ["-lc", `node ${q(appHome() + "/harness/init-project.mjs")} ${q(path)}`]);
+          if (h.code !== 0) return fail("Harness non installato: " + (h.stdout + h.stderr).trim().slice(0, 300));
+        }
+        // Se la cartella madre non è una radice di progetti.json, aggiungo il progetto all'elenco.
+        const { text, config } = await this.readConfig();
+        if (!(config.roots ?? []).map(expand).includes(c.parent.replace(/\/+$/, ""))) {
+          const projects = config.projects ?? [];
+          if (!projects.map(expand).includes(path)) projects.push(tilde(path));
+          await writeTextFile(this.configPath(), JSON.stringify({ ...config, projects }, null, 2) + "\n", text);
+        }
+        notify({ title: `Creato ${name}`, body: tilde(path), level: "success", timeout: 3000 });
+        this.creating = null;
+        this.launch({ path, name, agents: ["claude", "gemini"], harness: c.harness }, "chat");
+      } catch (e) { fail(String(e?.message ?? e)); }
+    });
+  }
+
+  newForm(t) {
+    const c = this.creating;
+    const toggle = (id, label, on, flip) => this.button(id, t, (on ? "✓ " : "") + label, null, (cx) => { flip(); cx.notify(); }, on);
+    return v_flex().flex_1().min_h(0).gap(12).pt(4)
+      .child(div().text_size(12).text_color(t.dim).child("Nome della cartella del progetto"))
+      .child(h_flex().h(36).flex_none().px(10).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
+        .child(Input.new(this.nameInput).flex_1().h_full().text_size(12.8).text_color(t.foreground)))
+      .child(h_flex().gap(8).items_center()
+        .child(div().text_size(12).text_color(t.dim).child("Dentro"))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(tilde(c.parent) + "/" + (this.nameInput.value().trim() || "…")))
+        .child(this.button("np-parent", t, "Cambia…", null, (cx) => this.pickParent(cx))))
+      .child(h_flex().gap(8).items_center()
+        .child(toggle("np-git", "git init", c.git, () => { c.git = !c.git; }))
+        .child(toggle("np-harness", "Installa harness (AGENTS.md, task, piani, changelog)", c.harness, () => { c.harness = !c.harness; })))
+      .when(Boolean(c.error), (el) => el.child(div().text_size(12).text_color(t.blocked).child(c.error)))
+      .child(div().flex_1())
+      .child(h_flex().gap(8).items_center()
+        .child(this.button("np-cancel", t, "Annulla", null, (cx) => { this.creating = null; this.input.focus(); cx.notify(); }))
+        .child(div().flex_1())
+        .child(this.button("np-create", t, c.busy ? "Creo…" : "Crea e apri la chat (Invio)", null, (cx) => this.create(cx), true)));
+  }
 
   launch(item, mode) {
     if (!item) return;
@@ -180,6 +273,10 @@ export default class Progetti extends View {
     return v_flex().id("progetti").size_full().p(16).gap(10).bg(t.popover).text_size(13)
       .on_key_down((e, cx) => {
         const k = e.key;
+        if (this.creating) {
+          if (k === "escape") { this.creating = null; this.input.focus(); cx.stop_propagation(); cx.notify(); }
+          return;
+        }
         if (k === "escape") return this.close();
         if (k === "down") this.at = Math.min(rows.length - 1, this.at + 1);
         else if (k === "up") this.at = Math.max(0, this.at - 1);
@@ -190,16 +287,19 @@ export default class Progetti extends View {
         cx.notify();
       })
       .child(h_flex().items_center().gap(8)
-        .child(div().flex_1().text_size(15).text_color(t.foreground).child("Progetti"))
-        .child(div().text_size(11).text_color(t.dim).child("Invio chat · ⇧Invio terminale Claude · ⌘Invio terminale Gemini · Esc")))
+        .child(div().flex_1().text_size(15).text_color(t.foreground).child(this.creating ? "Nuovo progetto" : "Progetti"))
+        .child(div().text_size(11).text_color(t.dim).child(this.creating ? "Invio crea · Esc torna all'elenco" : "Invio chat · ⇧Invio terminale Claude · ⌘Invio terminale Gemini · Esc")))
+      .when(Boolean(this.creating), (el) => el.child(this.newForm(t)))
+      .when(!this.creating, (el) => el
       .child(h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
         .child(svg("mods/workspace-chrome/search.svg").size(15).text_color(t.dim))
         .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground)))
       .child(body)
       .child(div().h(1).bg(t.border).flex_none())
       .child(h_flex().gap(8).items_center().flex_none()
+        .child(this.button("new", t, "+ Nuovo progetto…", null, (cx) => this.startNew(cx), true))
         .child(this.button("add", t, "+ Aggiungi cartella…", null, (cx) => this.addFolder(cx)))
         .child(div().flex_1())
-        .child(div().text_size(11).text_color(t.dim).child(`Claude: ${CLAUDE.join(" ")} · Gemini: ${GEMINI.join(" ")}`)));
+        .child(div().text_size(11).text_color(t.dim).child(`Claude: ${CLAUDE.join(" ")} · Gemini: ${GEMINI.join(" ")}`))));
   }
 }

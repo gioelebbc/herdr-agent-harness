@@ -6,11 +6,12 @@ set -eu
 
 SRC="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 REPO="$(cd "$(dirname "$0")" && pwd)"
-MODS="agent-chat agent-tasks agent-setup plan-view progetti rapidi revisione"
+MODS="agent-chat agent-tasks agent-setup plan-view progetti rapidi revisione files-md"
 
 for m in $MODS; do
   mkdir -p "$REPO/mods/$m"
   cp "$SRC/mods/$m/"*.js "$SRC/mods/$m/mod.json" "$REPO/mods/$m/"
+  for a in "$SRC/mods/$m/"*.svg; do if [ -e "$a" ]; then cp "$a" "$REPO/mods/$m/"; fi; done
 done
 cp "$SRC/harness/"*.mjs "$REPO/harness/"
 cp -R "$SRC/harness/template" "$REPO/harness/"

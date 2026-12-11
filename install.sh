@@ -6,7 +6,7 @@ set -eu
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
-MODS="agent-chat agent-tasks agent-setup plan-view progetti rapidi revisione"
+MODS="agent-chat agent-tasks agent-setup plan-view progetti rapidi revisione files-md"
 
 if [ ! -d "$DEST" ]; then
   echo "Non trovo la cartella di Herdr ($DEST). Apri Herdr almeno una volta, o imposta HERDR_APP_HOME." >&2
@@ -23,6 +23,7 @@ backup layouts/harness.json
 for m in $MODS; do
   mkdir -p "$DEST/mods/$m"
   cp "$SRC/mods/$m/"*.js "$SRC/mods/$m/mod.json" "$DEST/mods/$m/"
+  for a in "$SRC/mods/$m/"*.svg; do if [ -e "$a" ]; then cp "$a" "$DEST/mods/$m/"; fi; done
 done
 mkdir -p "$DEST/harness" "$DEST/layouts"
 cp "$SRC/harness/"*.mjs "$DEST/harness/"

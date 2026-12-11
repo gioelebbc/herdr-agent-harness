@@ -34,6 +34,21 @@ const resolvePath = (base, p) => {
   }
   return "/" + out.join("/");
 };
+// Link nei messaggi: web nel browser, .md e file di testo nel lettore (mod plan-view) in una tab,
+// cartelle e file binari (xlsx, pdf, immagini) con l'app di sistema. Percorsi relativi = dal progetto.
+async function openLink(url, baseDir, folder, cx) {
+  if (/^(https?|mailto):/i.test(url)) { cx.open_url(url); return; }
+  if (url.startsWith("#")) return;
+  let p = url.replace(/^file:\/\//i, "");
+  try { p = decodeURIComponent(p); } catch {}
+  p = p.replace(/#.*$/, "").replace(/:\d+(:\d+)?$/, "");
+  p = resolvePath(baseDir, expand(p));
+  const r = await exec("/bin/sh", ["-c", 'if [ -d "$1" ]; then echo dir; elif [ -f "$1" ]; then /usr/bin/file -b --mime-encoding "$1"; else echo missing; fi', "sh", p]).catch(() => null);
+  const kind = (r?.stdout ?? "missing").trim();
+  if (kind === "missing") { notify({ title: "File non trovato", body: tilde(p), level: "warning", timeout: 4000 }); return; }
+  if (kind === "dir" || kind === "binary") { exec("/usr/bin/open", [p]); return; }
+  run("tab.new", { name: baseName(p), mod: "plan-view", props: { file: p, folder } });
+}
 // Repository collegati: personali in <herdr>/repos.json ({ "<progetto>": ["~/…"] }, percorsi di questo computer),
 // condivisi col team in .agents/config.json "repos" (meglio relativi, es. "../gaica-backend").
 const REPOS_FILE = () => `${appHome()}/repos.json`;
@@ -354,13 +369,13 @@ export default class AgentChat extends View {
       const mode = MODES.find((m) => m.key === e.mode);
       return v_flex().id("m" + i).items_end().gap(3).pl(60).child(
         v_flex().px(12).py(8).rounded(10).bg(t.selected).text_color(t.foreground).text_size(13)
-          .child(TextView.markdown("u" + i, e.text).selectable(true)))
+          .child(this.md("u" + i, e.text)))
         .child(div().text_size(10.5).text_color(t.dim).child(`a ${who} · ${mode?.name ?? e.mode}`));
     }
     if (e.t === "text") {
       return v_flex().id("m" + i).gap(4).pr(30)
         .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim).child(AGENTS[e.agent]?.icon() ?? div()).child(who))
-        .child(div().text_size(13).text_color(t.foreground).child(TextView.markdown("t" + i, e.text).selectable(true)))
+        .child(div().text_size(13).text_color(t.foreground).child(this.md("t" + i, e.text)))
         .when(Boolean(e.last), (el) => el.child(h_flex().gap(6).child(this.smallButton("sp" + i, t, "Salva come piano", (cx) => this.savePlan(e.text, cx)))));
     }
     if (e.t === "tools") {
@@ -382,14 +397,14 @@ export default class AgentChat extends View {
           .child(AGENTS[e.agent]?.icon() ?? div()).child(`Piano proposto da ${who}`).child(div().flex_1())
           .child(this.smallButton("pp" + i, t, "Salva in .agents/plans", (cx) => this.savePlan(e.text, cx)))
           .child(this.smallButton("pa" + i, t, "Approva ed esegui (Auto)", (cx) => { this.mode = "auto"; this.input.set_value("Il piano va bene: procedi con l'implementazione e aggiorna TASKS.md e CHANGELOG.md."); this.send(cx); })))
-        .child(div().text_size(12.5).text_color(t.foreground).child(TextView.markdown("p" + i, e.text).selectable(true)));
+        .child(div().text_size(12.5).text_color(t.foreground).child(this.md("p" + i, e.text)));
     }
     if (e.t === "tool") {
       return h_flex().id("m" + i).gap(6).items_center().text_size(11).text_color(t.dim).overflow_hidden()
         .child(div().flex_none().child("⚙ " + e.name)).child(div().overflow_hidden().child(e.detail ?? ""));
     }
     if (e.t === "error") {
-      return div().id("m" + i).px(10).py(6).rounded(8).bg(t.surface).text_size(12).text_color(t.blocked).child(TextView.markdown("e" + i, e.text).selectable(true));
+      return div().id("m" + i).px(10).py(6).rounded(8).bg(t.surface).text_size(12).text_color(t.blocked).child(this.md("e" + i, e.text));
     }
     if (e.t === "resumed") {
       return v_flex().id("m" + i).gap(4).px(12).py(9).rounded(8).bg(t.surface).border_1().border_color(t.border)
@@ -483,6 +498,11 @@ export default class AgentChat extends View {
         .child("×")));
   }
 
+  md(id, text) {
+    return TextView.markdown(id, text).selectable(true)
+      .on_link_click((url, cx) => { openLink(url, this.folder, this.projectRoot(), cx); });
+  }
+
   smallButton(id, t, label, onClick) {
     return div().id(id).px(7).py(2).rounded(5).text_size(10.5).text_color(t.dim).border_1().border_color(t.border)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -512,7 +532,7 @@ export default class AgentChat extends View {
         .child(h_flex().gap(6).items_center().text_size(11).text_color(t.working)
           .child(AGENTS[this.runningAgent]?.icon() ?? div())
           .child(`${AGENTS[this.runningAgent]?.name ?? ""} sta lavorando · ${secs}s`))
-        .when(Boolean(this.live.trim()), (el) => el.child(div().text_size(13).text_color(t.foreground).child(TextView.markdown("live-md", this.live)))));
+        .when(Boolean(this.live.trim()), (el) => el.child(div().text_size(13).text_color(t.foreground).child(this.md("live-md", this.live)))));
     }
     if (items.length !== this.lastCount || this.running) {
       this.lastCount = items.length;
