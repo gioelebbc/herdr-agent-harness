@@ -5,7 +5,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView, Editor, EditorState } from "gpui-base";
-import { readTextFile, theme, props, run, home, watchFolder, exec, settings, notify } from "herdr";
+import { readTextFile, theme, props, run, home, watchFolder, exec, settings, notify, appHome } from "herdr";
 
 const AGENT_NAMES = { claude: "Claude", gemini: "Gemini" };
 const STATUS_COLORS = { bozza: "dim", approvato: "ansi4", "in corso": "ansi3", fatto: "ansi2" };
@@ -113,6 +113,15 @@ export default class PlanView extends View {
     }
   }
 
+  // Copia il file come testo formattato (HTML) + testo semplice: incollato in Teams/Outlook tiene la formattazione.
+  copyRich() {
+    const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+    exec("/bin/zsh", ["-lc", `node ${q(appHome() + "/harness/copy-rich.mjs")} ${q(this.file)}`]).then((r) => {
+      if (r.code !== 0) throw new Error((r.stdout + r.stderr).trim() || "copia non riuscita");
+      notify({ title: "Copiato con la formattazione", body: "Incolla in Teams con ⌘V", level: "success", timeout: 2500 });
+    }).catch((e) => notify({ title: "Non riesco a copiare", body: String(e?.message ?? e), level: "error" }));
+  }
+
   rel(path) {
     return path?.startsWith(this.folder + "/") ? path.slice(this.folder.length + 1) : tilde(path);
   }
@@ -174,6 +183,7 @@ export default class PlanView extends View {
         .child(v_flex().flex_1().min_w(0).gap(3)
           .child(div().text_size(big ? 17 : 14).text_color(t.foreground).truncate().child(plan.title))
           .child(div().text_size(11.5).text_color(t.dim).truncate().child(this.rel(this.file))))
+        .when(this.kind !== "code", (el) => el.child(this.btn("copy-rich", t, "Copia per Teams", () => this.copyRich())))
         .when(this.kind !== "code", (el) => el.child(this.btn("toggle-src", t, this.source ? "Formattato" : "Sorgente", () => { this.source = !this.source; })))
         .child(this.btn("open-sys", t, "Apri con l'app", () => exec("/usr/bin/open", [this.file])))
         .child(this.btn("reveal", t, "Finder", () => exec("/usr/bin/open", ["-R", this.file]))))

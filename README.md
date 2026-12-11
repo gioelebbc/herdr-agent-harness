@@ -12,7 +12,7 @@ Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del clien
 |---|---|
 | **Progetti** (⌘O) | Elenco dei progetti; Invio apre una chat, ⇧Invio un terminale Claude, ⌘Invio un terminale Gemini. **+ Nuovo progetto…** crea la cartella (nella prima cartella di `roots`, o dove scegli), fa `git init`, installa l'harness e apre la chat. |
 | **Chat** | Claude o Gemini, modalità Piano / Modifiche / Auto (⇧Tab), ⌘Invio invia, Esc ferma. Se cambi agente a metà, il nuovo riceve il riassunto di quello che si è perso. Piani salvabili in `.agents/plans/`. I link ai file nei messaggi si aprono: `.md` e testo nel lettore, il resto con l'app di sistema, il web nel browser. |
-| **Lettore di file** | Una tab con il Markdown formattato (titoli, tabelle, codice, link cliccabili) o il codice con i colori, aggiornata quando il file cambia. "Sorgente" mostra il Markdown grezzo. Nel pannello Files i `.md` si vedono formattati, con "Apri" per la tab. |
+| **Lettore di file** | Una tab con il Markdown formattato (titoli, tabelle, codice, link cliccabili) o il codice con i colori, aggiornata quando il file cambia. "Sorgente" mostra il Markdown grezzo. **Copia per Teams** (anche sotto ogni risposta in chat) mette negli appunti il testo formattato: incollato in Teams, Outlook o Word tiene titoli, grassetti, elenchi, tabelle e codice; i link a file locali diventano testo. Nel pannello Files i `.md` si vedono formattati, con "Apri" per la tab. |
 | **Colonna Task** (⌘⇧T) | Quattro viste: **Task** (kanban da `.agents/TASKS.md`), **Piani** (`.agents/plans/` e CHANGELOG), **PR** (PR aperte e CI con `gh`), **Cronologia** (sessioni Claude, Gemini e chat, anche nate nel terminale, da riprendere in chat o nel terminale). |
 | **Repository collegati** | "+ Repo" in testa alla chat: scegli altre cartelle (es. frontend e backend) che Claude e Gemini possono leggere e, fuori da Piano, modificare. Valgono per tutte le chat di quel progetto; × li scollega. |
 | **Worktree per task** | "Chat in worktree" crea un branch `task/t-012-…` in un worktree e apre lì la chat: due agenti su due task senza pestarsi i piedi. |
@@ -98,6 +98,7 @@ Opzioni in `dictation.json` (vedi `examples/dictation.json`): `device` (nome o i
 - **`harness/sessions.mjs`**: cronologia; legge solo inizio e fine dei file di sessione.
 - **`harness/agents-setup.mjs`**: skill e MCP condivisi (scan, condivisione, allineamento).
 - **`harness/dictate.mjs`**: registra e trascrive.
+- **`harness/copy-rich.mjs`**: Markdown → HTML negli appunti (macOS; altrove solo testo). `--html` stampa l'HTML.
 - **`mods/`**: le interfacce in Herdr (`agent-chat`, `agent-tasks`, `agent-setup`, `plan-view` = lettore di file e piani, `progetti`, `rapidi`, `revisione`, `files-md` = copia del pannello Files di Herdr che mostra il Markdown formattato).
 - **`layouts/harness.json`**: il layout `main` di Herdr con la colonna Task a destra e `files-md` al posto di `files`.
 

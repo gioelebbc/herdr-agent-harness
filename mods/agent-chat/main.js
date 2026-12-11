@@ -376,7 +376,9 @@ export default class AgentChat extends View {
       return v_flex().id("m" + i).gap(4).pr(30)
         .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim).child(AGENTS[e.agent]?.icon() ?? div()).child(who))
         .child(div().text_size(13).text_color(t.foreground).child(this.md("t" + i, e.text)))
-        .when(Boolean(e.last), (el) => el.child(h_flex().gap(6).child(this.smallButton("sp" + i, t, "Salva come piano", (cx) => this.savePlan(e.text, cx)))));
+        .child(h_flex().gap(6)
+          .child(this.smallButton("cp" + i, t, "Copia per Teams", (cx) => this.copyRich(e.text, cx)))
+          .when(Boolean(e.last), (el) => el.child(this.smallButton("sp" + i, t, "Salva come piano", (cx) => this.savePlan(e.text, cx)))));
     }
     if (e.t === "tools") {
       const open = this.expanded?.has(i);
@@ -395,6 +397,7 @@ export default class AgentChat extends View {
       return v_flex().id("m" + i).gap(6).p(12).rounded(10).border_1().border_color(t[MODES[0].color] ?? t.accent).bg(t.surface)
         .child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.foreground)
           .child(AGENTS[e.agent]?.icon() ?? div()).child(`Piano proposto da ${who}`).child(div().flex_1())
+          .child(this.smallButton("pc" + i, t, "Copia per Teams", (cx) => this.copyRich(e.text, cx)))
           .child(this.smallButton("pp" + i, t, "Salva in .agents/plans", (cx) => this.savePlan(e.text, cx)))
           .child(this.smallButton("pa" + i, t, "Approva ed esegui (Auto)", (cx) => { this.mode = "auto"; this.input.set_value("Il piano va bene: procedi con l'implementazione e aggiorna TASKS.md e CHANGELOG.md."); this.send(cx); })))
         .child(div().text_size(12.5).text_color(t.foreground).child(this.md("p" + i, e.text)));
@@ -496,6 +499,21 @@ export default class AgentChat extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => { cx.stop_propagation(); this.removeRepo(r.path, cx); })
         .child("×")));
+  }
+
+  // Copia il Markdown come testo formattato (HTML) + testo semplice: incollato in Teams/Outlook tiene la formattazione.
+  copyRich(text, cx) {
+    cx.spawn(async () => {
+      try {
+        const file = `${this.dir}/copia.md`;
+        await writeTextFile(file, text, await readTextFile(file));
+        const r = await exec("/bin/zsh", ["-lc", `node ${shellQuote(appHome() + "/harness/copy-rich.mjs")} ${shellQuote(file)}`]);
+        if (r.code !== 0) throw new Error((r.stdout + r.stderr).trim() || "copia non riuscita");
+        notify({ title: "Copiato con la formattazione", body: "Incolla in Teams con ⌘V", level: "success", timeout: 2500 });
+      } catch (e) {
+        notify({ title: "Non riesco a copiare", body: String(e?.message ?? e), level: "error" });
+      }
+    });
   }
 
   md(id, text) {
