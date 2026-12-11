@@ -77,9 +77,10 @@ if (agent === "claude") {
   for (const d of addDirs) argv.push("--add-dir", d);
   const mcp = mode === "plan" ? [] : mcpNames(".agents/plugins/progetto/mcp_config.json");
   const allow = mcp.map((n) => `mcp(progetto_${n}/*)`);
-  // Auto senza la modalità auto di agy: accept-edits da solo rifiuta i comandi (test, git, npm...)
-  // e in chat nessuno può approvarli. Li autorizzo per questa sessione, così Auto resta Auto.
-  if (mode === "auto" && MODES.gemini.auto !== "auto") allow.push("command(*)");
+  // Auto = tutti i comandi, anche fuori dalla sandbox di agy (Docker, rete, cartelle come ~/Desktop),
+  // per scelta dell'utente: senza questa regola decide un controllo automatico di agy che a volte nega
+  // (es. script con scanner di sicurezza) e in chat nessuno può approvare. Vale solo per questa sessione.
+  if (mode === "auto") allow.push("command(*)");
   if (allow.length) argv.push("--settings", JSON.stringify({ permissions: { allow } }));
 } else {
   emit({ t: "error", text: `Agente sconosciuto: ${agent}` });

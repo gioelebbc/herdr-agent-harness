@@ -105,7 +105,7 @@ I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config
 ## Limiti noti
 
 - In modalità Modifiche gli agenti non possono lanciare comandi (test, lint): non c'è un terminale per approvarli. Auto li lancia tutti.
-- Con alcuni account Google la modalità Auto di Gemini non è disponibile: l'harness usa al suo posto `accept-edits` e, solo per quella chat, autorizza i comandi (`command(*)`), così Auto resta Auto. In Modifiche i comandi restano rifiutati, come per Claude.
+- Gemini in Auto: il runner autorizza tutti i comandi (`command(*)`, solo per quella sessione), anche fuori dalla sandbox di agy: Docker, rete, cartelle come `~/Desktop`. Senza questa regola decide un controllo automatico di agy che a volte rifiuta (es. script con scanner di sicurezza) e in chat nessuno può approvare. Con alcuni account Google la modalità auto non c'è: l'harness usa `accept-edits` con la stessa regola. In Modifiche i comandi restano rifiutati, come per Claude.
 - Il limite di agenti di `.agents/config.json` vale per chat e pannelli, non per il menu "+" di Herdr.
 - La quota Claude si aggiorna solo quando gira una chat.
 - I repository collegati valgono per le chat, non per i terminali aperti da ⌘O (lì: `claude --add-dir <cartella>`).
