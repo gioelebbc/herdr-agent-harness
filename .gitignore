@@ -1,2 +1,9 @@
 .export-blocklist
 .DS_Store
+/programs.json
+/progetti.json
+/dictation.json
+/rapidi.json
+/repos.json
+data/
+*.bin

@@ -7,7 +7,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, TextView, ScrollHandle } from "gpui-base";
-import { exec, appHome, home, readTextFile, writeTextFile, theme, props, notify, run, nextCommand, panes, focused, playSound, shared, setShared } from "herdr";
+import { exec, appHome, home, readTextFile, writeTextFile, theme, props, notify, run, nextCommand, panes, focused, playSound, shared, setShared, pickFolder } from "herdr";
 import { mkdir } from "fs/promises";
 
 const AGENTS = {
@@ -24,6 +24,19 @@ const baseName = (p) => (p ?? "").replace(/\/+$/, "").split("/").pop();
 const today = () => new Date().toISOString().slice(0, 10);
 const slug = (s) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "piano";
 const shellQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+const expand = (p) => (p === "~" ? home() : p?.startsWith("~/") ? home() + p.slice(1) : p);
+// Percorso assoluto senza "." e "..": per i repo relativi di .agents/config.json (es. "../gaica-frontend").
+const resolvePath = (base, p) => {
+  const out = [];
+  for (const s of (p.startsWith("/") ? p : `${base}/${p}`).split("/")) {
+    if (!s || s === ".") continue;
+    if (s === "..") out.pop(); else out.push(s);
+  }
+  return "/" + out.join("/");
+};
+// Repository collegati: personali in <herdr>/repos.json ({ "<progetto>": ["~/…"] }, percorsi di questo computer),
+// condivisi col team in .agents/config.json "repos" (meglio relativi, es. "../gaica-backend").
+const REPOS_FILE = () => `${appHome()}/repos.json`;
 const PANES = "agent-chat.panes"; // pane id -> chat id, per ritrovare la propria pane
 
 // Se folder è un worktree git, la task list condivisa vive nel checkout principale.
@@ -67,6 +80,8 @@ export default class AgentChat extends View {
     this.scroll = ScrollHandle.new();
     this.lastCount = -1;
     this.wt = null;
+    this.repos = []; // [{ path, shared, ok }]
+    this.sentRepos = null; // repo già comunicati all'agente in questa vista
     this.quota = null;
     this.myPane = null;
     this.dict = null; // dettatura: { status: starting|recording|transcribing, since }
@@ -78,6 +93,7 @@ export default class AgentChat extends View {
         if (text) this.config = { ...this.config, ...JSON.parse(text) };
       } catch {}
       this.wt = await worktreeInfo(this.folder);
+      await this.loadRepos();
       this.hasHarness = (await readTextFile(`${this.folder}/.agents/TASKS.md`)) !== null
         || (this.wt && (await readTextFile(`${this.wt.main}/.agents/TASKS.md`)) !== null);
       const allowed = this.allowed();
@@ -234,10 +250,16 @@ export default class AgentChat extends View {
         await mkdir(this.dir, { recursive: true });
         const context = this.contextFor(agent);
         const session = this.sessions()[agent];
+        await this.loadRepos();
+        const repoDirs = this.repos.filter((r) => r.ok).map((r) => r.path);
+        const repoKey = repoDirs.join("\n");
+        const repoNote = repoDirs.length && (!session || this.sentRepos !== repoKey)
+          ? `Repository collegati a questo progetto: ${repoDirs.join(", ")}. Puoi leggerli e, fuori dalla modalità Piano, modificarli direttamente: non clonarli di nuovo. Task list, piani e CHANGELOG restano quelli di ${this.projectRoot()}.\n\n`
+          : "";
         const wtNote = this.wt && !session
           ? `Nota: lavori nel worktree ${this.wt.top} (branch ${this.wt.branch}). La task list condivisa è ${this.wt.main}/.agents/TASKS.md: aggiorna lo stato del task lì, non nel worktree. Le regole comuni sono in ${this.wt.main}/AGENTS.md (leggile se nel worktree mancano). Piani in .agents/plans/ e voci di CHANGELOG.md invece vanno nel worktree: fanno parte del branch.\n\n`
           : "";
-        const prompt = wtNote + (context
+        const prompt = repoNote + wtNote + (context
           ? `Contesto: in questa chat lavori insieme a un altro agente sullo stesso progetto. Ecco cosa è successo dopo il tuo ultimo intervento:\n\n${context}\n\n---\n\nNuova richiesta dell'utente:\n${text}`
           : text);
         const eventsPath = `${this.dir}/events.jsonl`;
@@ -249,9 +271,12 @@ export default class AgentChat extends View {
         const runner = `${appHome()}/harness/runner.mjs`;
         const argv = [runner, "--agent", agent, "--mode", mode, "--cwd", this.folder, "--dir", this.dir, "--prompt-file", promptPath];
         if (session) argv.push("--session", session);
-        if (this.wt) argv.push("--add-dir", this.wt.main);
+        // Il runner accetta un solo --add-dir con le cartelle separate da a capo.
+        const addDirs = [...(this.wt ? [this.wt.main] : []), ...repoDirs];
+        if (addDirs.length) argv.push("--add-dir", addDirs.join("\n"));
         const r = await exec("/bin/zsh", ["-lc", `nohup node ${argv.map(shellQuote).join(" ")} >${shellQuote(this.dir + "/runner.log")} 2>&1 &`], { cwd: this.folder });
         if (r.code !== 0) throw new Error(r.stderr || "avvio non riuscito");
+        this.sentRepos = repoKey;
       } catch (e) {
         this.running = false;
         notify({ title: "La chat non è partita", body: String(e?.message ?? e), level: "error" });
@@ -382,6 +407,82 @@ export default class AgentChat extends View {
     return null;
   }
 
+  // Cartella del progetto principale (anche da un worktree): è la chiave dei repo collegati.
+  projectRoot() { return this.wt ? this.wt.main : this.folder; }
+
+  async readReposFile() {
+    const text = await readTextFile(REPOS_FILE()).catch(() => null);
+    let data = {};
+    try { data = JSON.parse(text ?? "{}") ?? {}; } catch {}
+    return { text, data };
+  }
+
+  async loadRepos() {
+    const base = this.projectRoot();
+    const shared = (Array.isArray(this.config.repos) ? this.config.repos : []).map((p) => resolvePath(base, expand(String(p))));
+    const { data } = await this.readReposFile();
+    const mine = (data[tilde(base)] ?? []).map((p) => expand(String(p)));
+    const seen = new Set([base]);
+    const list = [...shared.map((path) => ({ path, shared: true })), ...mine.map((path) => ({ path, shared: false }))]
+      .filter((r) => !seen.has(r.path) && seen.add(r.path));
+    let exists = new Set();
+    if (list.length) {
+      const r = await exec("/bin/sh", ["-c", 'for d in "$@"; do [ -d "$d" ] && printf "%s\\n" "$d"; done', "sh", ...list.map((r) => r.path)]).catch(() => null);
+      exists = new Set((r?.stdout ?? "").split("\n").filter(Boolean));
+    }
+    this.repos = list.map((r) => ({ ...r, ok: exists.has(r.path) }));
+  }
+
+  addRepo(cx) {
+    cx.spawn(async (cx) => {
+      const folder = await pickFolder({ prompt: "Collega" });
+      if (!folder) return;
+      const base = this.projectRoot();
+      if (folder === base || this.repos.some((r) => r.path === folder)) {
+        notify({ title: "Già collegato", body: tilde(folder), level: "info", timeout: 2500 });
+        return;
+      }
+      try {
+        const { text, data } = await this.readReposFile();
+        const key = tilde(base);
+        data[key] = [...(data[key] ?? []), tilde(folder)];
+        await writeTextFile(REPOS_FILE(), JSON.stringify(data, null, 2) + "\n", text);
+        await this.loadRepos();
+        notify({ title: `Collegato ${baseName(folder)}`, body: "Claude e Gemini lo vedono dal prossimo messaggio.", level: "success", timeout: 3000 });
+      } catch (e) {
+        notify({ title: "Non riesco a salvare repos.json", body: String(e?.message ?? e), level: "error" });
+      }
+      cx.notify();
+    });
+  }
+
+  removeRepo(path, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const { text, data } = await this.readReposFile();
+        const key = tilde(this.projectRoot());
+        data[key] = (data[key] ?? []).filter((p) => expand(String(p)) !== path);
+        if (!data[key].length) delete data[key];
+        await writeTextFile(REPOS_FILE(), JSON.stringify(data, null, 2) + "\n", text);
+        await this.loadRepos();
+      } catch (e) {
+        notify({ title: "Non riesco a salvare repos.json", body: String(e?.message ?? e), level: "error" });
+      }
+      cx.notify();
+    });
+  }
+
+  repoChip(r, i, t) {
+    return h_flex().id("repo-" + i).flex_none().gap(4).items_center().px(6).py(1).rounded(5)
+      .bg(t.surface).border_1().border_color(r.ok ? t.border : t.blocked)
+      .text_size(10.5).text_color(r.ok ? t.foreground : t.blocked)
+      .child(div().child((r.ok ? "" : "manca · ") + baseName(r.path) + (r.shared ? " · team" : "")))
+      .when(!r.shared, (el) => el.child(div().id("repo-x-" + i).px(2).rounded(3).text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.removeRepo(r.path, cx); })
+        .child("×")));
+  }
+
   smallButton(id, t, label, onClick) {
     return div().id(id).px(7).py(2).rounded(5).text_size(10.5).text_color(t.dim).border_1().border_color(t.border)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -430,8 +531,10 @@ export default class AgentChat extends View {
       })
       // Intestazione
       .child(h_flex().h(40).flex_none().px(14).gap(8).items_center().border_b_1().border_color(t.border).bg(t.chrome)
-        .child(div().text_size(13).text_color(t.foreground).child(baseName(this.folder)))
-        .child(div().text_size(11).text_color(t.dim).overflow_hidden().child(this.events.find((e) => e.t === "user")?.text.split("\n")[0].slice(0, 60) ?? this.events.find((e) => e.t === "resumed")?.title?.slice(0, 60) ?? "Nuova chat"))
+        .child(div().flex_none().text_size(13).text_color(t.foreground).child(baseName(this.folder)))
+        .children(this.repos.map((r, i) => this.repoChip(r, i, t)))
+        .child(this.smallButton("add-repo", t, "+ Repo", (cx) => this.addRepo(cx)))
+        .child(div().min_w(0).text_size(11).text_color(t.dim).truncate().child(this.events.find((e) => e.t === "user")?.text.split("\n")[0].slice(0, 60) ?? this.events.find((e) => e.t === "resumed")?.title?.slice(0, 60) ?? "Nuova chat"))
         .child(div().flex_1())
         .child(this.smallButton("new-chat", t, "+ Nuova chat", () => run("tab.new", { name: "Chat", mod: "agent-chat", props: { folder: this.folder, chat: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), agent: this.agent, mode: this.mode } })))
         .child(this.smallButton("toggle-tasks", t, "Task", () => run("layout.toggle", { id: "tasks" }))))
@@ -444,7 +547,10 @@ export default class AgentChat extends View {
         .when(empty, (el) => el.child(v_flex().gap(6).pt(40).items_center().text_color(t.dim)
           .child(div().text_size(15).text_color(t.foreground).child("Su cosa lavoriamo?"))
           .child(div().text_size(12).child("Parti in Piano per farti proporre un piano, poi passa ad Auto per eseguirlo."))
-          .child(div().text_size(12).child(`Progetto: ${tilde(this.folder)}`))))
+          .child(div().text_size(12).child(`Progetto: ${tilde(this.folder)}`))
+          .child(div().text_size(12).child(this.repos.length
+            ? `Repository collegati: ${this.repos.map((r) => baseName(r.path)).join(", ")}`
+            : "Altri repository (es. frontend e backend): \"+ Repo\" in alto."))))
         .children(items))
       // Composer
       .child(v_flex().flex_none().px(14).pt(8).pb(12).gap(8).border_t_1().border_color(t.border).bg(t.chrome)

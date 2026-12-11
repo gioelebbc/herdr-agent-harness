@@ -76,7 +76,11 @@ if (agent === "claude") {
   if (session) argv.push("--conversation", session);
   for (const d of addDirs) argv.push("--add-dir", d);
   const mcp = mode === "plan" ? [] : mcpNames(".agents/plugins/progetto/mcp_config.json");
-  if (mcp.length) argv.push("--settings", JSON.stringify({ permissions: { allow: mcp.map((n) => `mcp(progetto_${n}/*)`) } }));
+  const allow = mcp.map((n) => `mcp(progetto_${n}/*)`);
+  // Auto senza la modalità auto di agy: accept-edits da solo rifiuta i comandi (test, git, npm...)
+  // e in chat nessuno può approvarli. Li autorizzo per questa sessione, così Auto resta Auto.
+  if (mode === "auto" && MODES.gemini.auto !== "auto") allow.push("command(*)");
+  if (allow.length) argv.push("--settings", JSON.stringify({ permissions: { allow } }));
 } else {
   emit({ t: "error", text: `Agente sconosciuto: ${agent}` });
   process.exit(1);

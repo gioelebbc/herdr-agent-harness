@@ -13,6 +13,7 @@ Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del clien
 | **Progetti** (⌘O) | Elenco dei progetti; Invio apre una chat, ⇧Invio un terminale Claude, ⌘Invio un terminale Gemini. |
 | **Chat** | Claude o Gemini, modalità Piano / Modifiche / Auto (⇧Tab), ⌘Invio invia, Esc ferma. Se cambi agente a metà, il nuovo riceve il riassunto di quello che si è perso. Piani salvabili in `.agents/plans/`. |
 | **Colonna Task** (⌘⇧T) | Quattro viste: **Task** (kanban da `.agents/TASKS.md`), **Piani** (`.agents/plans/` e CHANGELOG), **PR** (PR aperte e CI con `gh`), **Cronologia** (sessioni Claude, Gemini e chat, anche nate nel terminale, da riprendere in chat o nel terminale). |
+| **Repository collegati** | "+ Repo" in testa alla chat: scegli altre cartelle (es. frontend e backend) che Claude e Gemini possono leggere e, fuori da Piano, modificare. Valgono per tutte le chat di quel progetto; × li scollega. |
 | **Worktree per task** | "Chat in worktree" crea un branch `task/t-012-…` in un worktree e apre lì la chat: due agenti su due task senza pestarsi i piedi. |
 | **Avvisi e quota** | Suono e avviso quando un agente finisce o ha un piano da approvare; quota Claude (5h / 7 giorni) e token Gemini del giorno. |
 | **Skill e MCP** | Una sola fonte nel progetto: `.agents/skills/` (Gemini le legge da lì, Claude tramite link in `.claude/skills/`) e `.agents/mcp.json` (copiato in `.mcp.json` per Claude e in un plugin di progetto per Gemini). Niente nelle configurazioni globali. |
@@ -27,7 +28,9 @@ Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del clien
 - `AGENTS.md` con un blocco di regole comuni (task list, piani, changelog, skill e MCP), aggiornabile;
 - `CLAUDE.md` che importa `AGENTS.md` (`@AGENTS.md`), così Claude e Gemini leggono le stesse regole;
 - `CHANGELOG.md`, `.agents/TASKS.md`, `.agents/plans/_template.md`;
-- `.agents/config.json`: `agents` limita gli agenti permessi nel progetto (es. `["gemini"]`), più agente e modalità di default.
+- `.agents/config.json`: `agents` limita gli agenti permessi nel progetto (es. `["gemini"]`), più agente e modalità di default. `repos` (facoltativo) elenca repository collegati condivisi col team, meglio relativi: `["../mio-backend"]`.
+
+I repository collegati con "+ Repo" sono personali: stanno in `~/.config/herdr-app/repos.json` (progetto → cartelle), non nel progetto, perché i percorsi cambiano da un computer all'altro. Nella chat compaiono come etichette; quelli di `.agents/config.json` hanno "team" e non si scollegano da lì.
 
 ## Requisiti
 
@@ -102,9 +105,10 @@ I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config
 ## Limiti noti
 
 - In modalità Modifiche gli agenti non possono lanciare comandi (test, lint): non c'è un terminale per approvarli. Auto li lancia tutti.
-- Con alcuni account Google la modalità Auto di Gemini non è disponibile: l'harness usa al suo posto `accept-edits`. Per i comandi serve `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` (es. `command(*)`), altrimenti in chat vengono rifiutati.
+- Con alcuni account Google la modalità Auto di Gemini non è disponibile: l'harness usa al suo posto `accept-edits` e, solo per quella chat, autorizza i comandi (`command(*)`), così Auto resta Auto. In Modifiche i comandi restano rifiutati, come per Claude.
 - Il limite di agenti di `.agents/config.json` vale per chat e pannelli, non per il menu "+" di Herdr.
 - La quota Claude si aggiorna solo quando gira una chat.
+- I repository collegati valgono per le chat, non per i terminali aperti da ⌘O (lì: `claude --add-dir <cartella>`).
 - Pensato e provato su macOS: gli script usano `/bin/zsh`. `dictate.mjs` supporta Windows (dshow) ma il resto non è stato provato lì.
 - Testi dell'interfaccia in italiano.
 
