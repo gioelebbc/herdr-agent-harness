@@ -1,9 +1,11 @@
 // Copia di "files" di Herdr (harness): i .md si leggono formattati, con link cliccabili e
-// "Apri" per il lettore in una tab (mod plan-view). Il resto è come l'originale.
+// "Apri" per il lettore in una tab (mod plan-view). In più: "+ Carica" e il trascinamento di file
+// e cartelle dal Finder, che li copiano nel progetto (su una cartella dell'albero: dentro quella).
+// Il resto è come l'originale.
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, run, notify, home } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, run, notify, home, pickFiles } from "herdr";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -81,6 +83,15 @@ async function openLink(url, baseDir, cx) {
   if (kind === "dir" || kind === "binary") { exec("/usr/bin/open", [p]); return; }
   run("tab.new", { name: p.split("/").pop(), mod: "plan-view", props: { file: p } });
 }
+
+// Copia i file (o le cartelle) in dest senza sovrascrivere: se il nome c'è già diventa "nome 2.ext".
+// Stampa i nomi creati; salta ciò che sta già in quella cartella o la cartella dentro sé stessa.
+const COPY = 'dest="$1"; shift; for src in "$@"; do src=${src%/}; [ -e "$src" ] || continue; '
+  + 'name=${src##*/}; if [ "${src%/*}" = "$dest" ]; then echo "$name" >&2; continue; fi; '
+  + 'case "$dest/" in "$src"/*) echo "$name" >&2; continue;; esac; '
+  + 'base=$name; ext=""; case "$name" in ?*.*) base=${name%.*}; ext=".${name##*.}";; esac; '
+  + 'out="$dest/$name"; i=2; while [ -e "$out" ] || [ -L "$out" ]; do out="$dest/$base $i$ext"; i=$((i+1)); done; '
+  + '/bin/cp -Rp "$src" "$out" && printf "%s\\n" "${out##*/}"; done';
 
 async function directory(path, on) {
   const windowsDirectory = async () => {
@@ -282,6 +293,7 @@ export default class Files extends View {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        .on_drop((e, cx) => { cx.stop_propagation(); this.dropAt = Date.now(); this.upload(e.paths, entry.dir ? path : prefix, cx); })
         .child(entry.dir ? svg(`mods/files-md/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files-md/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
@@ -289,6 +301,33 @@ export default class Files extends View {
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }
     return out;
+  }
+
+  // Copia nel progetto i file scelti o trascinati. dest: cartella relativa alla radice ("" = radice).
+  upload(paths, dest, cx) {
+    if (!paths?.length) return;
+    if (this.on) { notify({ title: "Caricamento non disponibile", body: "Funziona solo con le cartelle di questo Mac.", level: "warning", timeout: 4000 }); return; }
+    if (!this.root) return;
+    const context = this.context, target = dest ? under(this.root, dest) : this.root;
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("/bin/sh", ["-c", COPY, "carica", target, ...paths]);
+        const made = r.stdout.split("\n").filter(Boolean), skipped = r.stderr.split("\n").filter(Boolean);
+        if (r.code !== 0 && !made.length) throw new Error(r.stderr || "copia non riuscita");
+        const where = dest || this.root.split("/").pop();
+        if (made.length) notify({ title: made.length === 1 ? `Copiato in ${where}` : `Copiati ${made.length} elementi in ${where}`,
+          body: made.slice(0, 5).join(", ") + (made.length > 5 ? "…" : ""), timeout: 4000 });
+        if (skipped.length) notify({ title: "Già in quella cartella", body: skipped.slice(0, 5).join(", "), level: "warning", timeout: 4000 });
+        if (dest && !this.folders.has(dest) && this.current(context)) this.toggle(dest, cx);
+        if (this.current(context)) { context.dirtyAt = Date.now() + 1; context.catchUp = true; this.refreshIfDue(cx); }
+      } catch (e) { notify({ title: "Copia non riuscita", body: String(e?.message ?? e), level: "error", timeout: 6000 }); }
+      finally { cx.notify(); }
+    });
+  }
+
+  async chooseFiles(cx) {
+    const paths = await pickFiles({ prompt: "Copia nel progetto", multiple: true }).catch(() => null);
+    if (paths?.length) this.upload(paths, "", cx);
   }
 
   headBtn(id, t, label, onClick) {
@@ -304,6 +343,7 @@ export default class Files extends View {
     const font = this.code ? settings() : null;
     const bare = props()?.bare === true;
     return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .on_drop((e, cx) => { if (Date.now() - (this.dropAt ?? 0) < 300) return; this.upload(e.paths, this.file?.includes("/") ? dirOf(this.file) : "", cx); })
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
         .when(bare, el => el.text_size(12.5))
@@ -311,11 +351,14 @@ export default class Files extends View {
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
+        .when(!this.file && Boolean(this.root) && !this.on, el => el.child(this.headBtn("files-upload", t, "+ Carica", () => this.chooseFiles(cx))))
         .when(this.mdText !== null && Boolean(this.file), el => el.child(this.headBtn("files-src", t, this.mdSource ? "Formattato" : "Sorgente", () => { this.mdSource = !this.mdSource; })))
         .when(Boolean(this.file) && !this.on, el => el.child(this.headBtn("files-tab", t, "Apri", () => run("tab.new", { name: this.file.split("/").pop(), mod: "plan-view", props: { file: under(this.root, this.file) } })))))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
-        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
+        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))
+        .when(Boolean(this.entries.get("")?.length) && !this.on, el => el.child(div().px(8).pt(10).pb(6).text_size(11).text_color(t.dim)
+          .child("Trascina qui file o cartelle per copiarli nel progetto (su una cartella: dentro quella)")))))
       .when(Boolean(this.file), el => el.child(this.mdText !== null && !this.mdSource
         ? v_flex().id("files-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).text_size(13)
           .child(TextView.markdown("files-md-text", this.mdText || "_Vuoto._").selectable(true)
