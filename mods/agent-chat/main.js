@@ -9,6 +9,19 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, TextView, ScrollHandle } from "gpui-base";
 import { exec, appHome, home, readTextFile, writeTextFile, theme, props, notify, run, nextCommand, panes, focused, playSound, shared, setShared, pickFolder } from "herdr";
 import { mkdir } from "fs/promises";
+import {
+  DEFAULT_COMPACT_AT,
+  compactThreshold,
+  isAutoCompactEnabled,
+  mergeChatConfig,
+  patchAutoCompactJson,
+  activeSessions,
+  latestContext,
+  shouldAutoCompact,
+  canCompact,
+  buildContextFor,
+  buildCompactPrompt,
+} from "./compact.js";
 
 const AGENTS = {
   claude: { name: "Claude", icon: () => image("icons/claude.svg").size(13) },
@@ -25,7 +38,7 @@ const today = () => new Date().toISOString().slice(0, 10);
 const slug = (s) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "piano";
 const shellQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 const expand = (p) => (p === "~" ? home() : p?.startsWith("~/") ? home() + p.slice(1) : p);
-// Percorso assoluto senza "." e "..": per i repo relativi di .agents/config.json (es. "../gaica-frontend").
+// Percorso assoluto senza "." e "..": per i repo relativi di .agents/config.json (es. "../mio-frontend").
 const resolvePath = (base, p) => {
   const out = [];
   for (const s of (p.startsWith("/") ? p : `${base}/${p}`).split("/")) {
@@ -50,9 +63,11 @@ async function openLink(url, baseDir, folder, cx) {
   run("tab.new", { name: baseName(p), mod: "plan-view", props: { file: p, folder } });
 }
 // Repository collegati: personali in <herdr>/repos.json ({ "<progetto>": ["~/…"] }, percorsi di questo computer),
-// condivisi col team in .agents/config.json "repos" (meglio relativi, es. "../gaica-backend").
+// condivisi col team in .agents/config.json "repos" (meglio relativi, es. "../mio-backend").
 const REPOS_FILE = () => `${appHome()}/repos.json`;
 const PANES = "agent-chat.panes"; // pane id -> chat id, per ritrovare la propria pane
+// Sincronizzazione live del dial auto-compact tra più chat aperte.
+const AUTO_COMPACT_SYNC = "agent-chat.autoCompact";
 // Menzioni @file. Il pannello Files chiede di citare un file scrivendo qui { path, at, done }.
 const MENTION_REQ = "agent-chat.mention";
 // Elenco dei file di una cartella: git (tracciati + nuovi, senza gli ignorati) o find senza le cartelle pesanti.
@@ -103,12 +118,13 @@ export default class AgentChat extends View {
     this.folder = p.folder ?? home();
     this.chat = p.chat ?? (Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
     this.dir = `${appHome()}/data/agent-chat/${this.chat}`;
-    this.config = { agents: ["claude", "gemini"], defaultAgent: "claude", defaultMode: "plan" };
+    this.config = { agents: ["claude", "gemini"], defaultAgent: "claude", defaultMode: "plan", autoCompact: true, compactAt: { ...DEFAULT_COMPACT_AT } };
     this.agent = p.agent ?? null;
     this.mode = p.mode ?? null;
     this.events = [];
     this.live = "";
     this.running = false;
+    this.runningCompact = false;
     this.hasHarness = true;
     this.input = TextareaState.new({ placeholder: "Scrivi all'agente…  (Invio invia · ⇧Invio a capo · ⇧Tab cambia modalità · @ cita un file)", value: p.draft ?? "" });
     this.input.set_auto_grow(2, 12);
@@ -136,6 +152,7 @@ export default class AgentChat extends View {
     }
     this.mention = null; // { start, query, sel, items } mentre si scrive @…
     this.openedAt = Date.now();
+    this.lastAutoCompactSync = this.openedAt;
     this.input.focus();
     cx.timer.after(300, () => this.input.focus());
     this.scroll = ScrollHandle.new();
@@ -149,10 +166,17 @@ export default class AgentChat extends View {
     this.dictDir = `${appHome()}/data/dictation/${this.chat}`;
 
     cx.spawn(async (cx) => {
+      let globalCfg = null;
+      let projectCfg = null;
+      try {
+        const globalText = await readTextFile(`${appHome()}/harness.json`);
+        if (globalText) globalCfg = JSON.parse(globalText);
+      } catch {}
       try {
         const text = await readTextFile(`${this.folder}/.agents/config.json`);
-        if (text) this.config = { ...this.config, ...JSON.parse(text) };
+        if (text) projectCfg = JSON.parse(text);
       } catch {}
+      this.config = mergeChatConfig(this.config, globalCfg, projectCfg);
       this.wt = await worktreeInfo(this.folder);
       await this.loadRepos();
       this.hasHarness = (await readTextFile(`${this.folder}/.agents/TASKS.md`)) !== null
@@ -189,15 +213,17 @@ export default class AgentChat extends View {
         else if (c === "stop") this.stop(cx);
         else if (c === "focus") this.input.focus();
         else if (c === "dictate") this.toggleDictation(cx);
+        else if (c === "compact") this.compact(cx);
+        else if (c === "toggle-auto-compact") this.toggleAutoCompact(cx);
         cx.notify();
       }
     });
     this.claimPane();
     cx.timer.every(1500, () => this.claimPane());
-    cx.timer.every(250, (cx) => { if (this.dict && !this.dictPolling) this.pollDictation(cx); this.takeMentionRequest(cx); });
+    cx.timer.every(250, (cx) => { if (this.dict && !this.dictPolling) this.pollDictation(cx); this.takeMentionRequest(cx); this.syncAutoCompact(cx); });
     cx.timer.every(450, (cx) => {
       if (!this.running || this.refreshing) return;
-      cx.spawn(async (cx) => { await this.refresh(); cx.notify(); });
+      cx.spawn(async (cx) => { await this.refresh(cx); cx.notify(); });
     });
   }
 
@@ -222,25 +248,36 @@ export default class AgentChat extends View {
     return Boolean(this.myPane && f && f.pane === this.myPane);
   }
 
-  // Fine turno: avviso + suono, solo se non stai già guardando questa chat.
-  finished() {
+  // Fine turno: avviso + suono (solo se non stai già guardando), e auto-compact se superata la soglia.
+  finished(cx) {
     const last = [...this.events].reverse();
     const done = last.find((e) => e.t === "done");
     if (!done) return;
     const who = AGENTS[done.agent]?.name ?? done.agent;
+    if (done.compact) {
+      if (!done.ok && !done.stopped) {
+        playSound("blocked");
+        notify({ title: `${who}: compattazione non riuscita`, body: "La sessione precedente è rimasta attiva.", level: "warning", timeout: 8000 });
+      }
+      return;
+    }
     const plan = last.slice(0, last.indexOf(done) + 50).find((e) => e.t === "plan" && e.at >= (this.runningSince ?? 0) - 1000);
     const text = last.find((e) => e.t === "text");
     const error = last.find((e) => e.t === "error" && e.at >= (this.runningSince ?? 0) - 1000);
     const blocked = Boolean(plan) || !done.ok;
     playSound(blocked ? "blocked" : "done");
-    if (this.viewing()) return;
-    notify({
-      title: done.stopped ? `${who} interrotto · ${baseName(this.wt ? this.wt.main : this.folder)}` : !done.ok ? `${who}: errore · ${baseName(this.wt ? this.wt.main : this.folder)}` : plan ? `${who} ha un piano da approvare · ${baseName(this.wt ? this.wt.main : this.folder)}` : `${who} ha finito · ${baseName(this.wt ? this.wt.main : this.folder)}`,
-      body: ((error && !done.ok ? error.text : text?.text) ?? "").replace(/[#*`>]/g, "").split("\n").find((l) => l.trim())?.slice(0, 140) ?? "",
-      level: !done.ok ? "error" : plan ? "warning" : "success",
-      timeout: 12000,
-      action: this.myPane ? { name: "pane.focus", args: { pane: this.myPane } } : undefined,
-    });
+    if (!this.viewing()) {
+      notify({
+        title: done.stopped ? `${who} interrotto · ${baseName(this.wt ? this.wt.main : this.folder)}` : !done.ok ? `${who}: errore · ${baseName(this.wt ? this.wt.main : this.folder)}` : plan ? `${who} ha un piano da approvare · ${baseName(this.wt ? this.wt.main : this.folder)}` : `${who} ha finito · ${baseName(this.wt ? this.wt.main : this.folder)}`,
+        body: ((error && !done.ok ? error.text : text?.text) ?? "").replace(/[#*`>]/g, "").split("\n").find((l) => l.trim())?.slice(0, 140) ?? "",
+        level: !done.ok ? "error" : plan ? "warning" : "success",
+        timeout: 12000,
+        action: this.myPane ? { name: "pane.focus", args: { pane: this.myPane } } : undefined,
+      });
+    }
+    if (cx && done.ok && !done.stopped && shouldAutoCompact(this.events, done.agent, this.config)) {
+      this.compact(cx, { auto: true, agent: done.agent });
+    }
   }
 
   allowed() {
@@ -248,7 +285,7 @@ export default class AgentChat extends View {
     return a.length ? a : ["claude"];
   }
 
-  async refresh() {
+  async refresh(cx = null) {
     this.refreshing = true;
     try {
       const text = (await readTextFile(`${this.dir}/events.jsonl`)) ?? "";
@@ -266,34 +303,72 @@ export default class AgentChat extends View {
       if (lastStart > lastDone && pid === null) this.running = false;
       const wasRunning = this.wasRunning;
       this.wasRunning = this.running;
-      if (wasRunning && !this.running) this.finished();
       this.runningAgent = this.running ? events[lastStart].agent : null;
+      this.runningCompact = this.running ? Boolean(events[lastStart].compact) : false;
       this.runningSince = this.running ? events[lastStart].at : this.runningSince;
       try { this.quota = JSON.parse((await readTextFile(`${appHome()}/data/agent-chat/quota.json`)) ?? "null"); } catch {}
+      if (wasRunning && !this.running) this.finished(cx);
     } finally {
       this.refreshing = false;
     }
   }
 
   sessions() {
-    const s = {};
-    for (const e of this.events) if (e.t === "session") s[e.agent] = e.id;
-    return s;
+    return activeSessions(this.events);
   }
 
-  // Quello che l'agente non ha visto: tutto dopo il suo ultimo turno (o tutta la chat).
+  // Quello che l'agente non ha visto: riassunto di compattazione e messaggi dopo il suo ultimo turno.
   contextFor(agent) {
-    let since = -1;
-    this.events.forEach((e, i) => { if (e.t === "done" && e.agent === agent) since = i; });
-    const lines = [];
-    for (const e of this.events.slice(since + 1)) {
-      if (e.t === "user") lines.push(`### Utente\n${e.text}`);
-      else if (e.t === "text" && e.agent !== agent) lines.push(`### ${AGENTS[e.agent]?.name ?? e.agent}\n${e.text}`);
-      else if (e.t === "plan" && e.agent !== agent) lines.push(`### Piano di ${AGENTS[e.agent]?.name ?? e.agent}\n${e.text}`);
+    return buildContextFor(this.events, agent, { claude: "Claude", gemini: "Gemini" });
+  }
+
+  // Compatta il contesto dell'agente corrente (manuale o automatico): chiede un handoff
+  // strutturato in modalità Piano, azzera la sessione e riparte pulito dal turno successivo.
+  compact(cx, { auto = false, agent = null } = {}) {
+    if (this.running) return;
+    const target = agent ?? this.agent;
+    if (!canCompact(this.events, target)) {
+      if (!auto) notify({ title: "Niente da compattare", body: "La sessione è già vuota o appena compattata.", level: "info", timeout: 3500 });
+      return;
     }
-    let text = lines.join("\n\n");
-    if (text.length > 16000) text = "…\n" + text.slice(-16000);
-    return text;
+    this.running = true;
+    this.runningAgent = target;
+    this.runningCompact = true;
+    this.runningSince = Date.now();
+    this.wasRunning = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await mkdir(this.dir, { recursive: true });
+        const session = this.sessions()[target];
+        const prevContext = latestContext(this.events, target);
+        const prompt = buildCompactPrompt(this.events, target, Boolean(session), { claude: "Claude", gemini: "Gemini" });
+        const promptPath = `${this.dir}/prompt.txt`;
+        await writeTextFile(promptPath, prompt, await readTextFile(promptPath));
+        const runner = `${appHome()}/harness/runner.mjs`;
+        const argv = [
+          runner,
+          "--agent", target,
+          "--mode", "plan",
+          "--compact", "1",
+          "--auto", auto ? "1" : "0",
+          "--prev-context", String(prevContext || 0),
+          "--cwd", this.folder,
+          "--dir", this.dir,
+          "--prompt-file", promptPath,
+        ];
+        if (session) argv.push("--session", session);
+        const r = await exec("/bin/zsh", ["-lc", `nohup node ${argv.map(shellQuote).join(" ")} >${shellQuote(this.dir + "/runner.log")} 2>&1 &`], { cwd: this.folder });
+        if (r.code !== 0) throw new Error(r.stderr || "avvio compattazione non riuscito");
+      } catch (e) {
+        this.running = false;
+        this.runningCompact = false;
+        notify({ title: "Compattazione non avviata", body: String(e?.message ?? e), level: "error" });
+      }
+      await new Promise((r) => cx.timer.after(400, r));
+      await this.refresh(cx);
+      cx.notify();
+    });
   }
 
   async send(cx) {
@@ -323,7 +398,7 @@ export default class AgentChat extends View {
         const cited = await this.mentionedPaths(text);
         const request = cited.length ? `${text}\n\n(File e cartelle citati con @, percorsi completi: ${cited.join(", ")})` : text;
         const prompt = repoNote + wtNote + (context
-          ? `Contesto: in questa chat lavori insieme a un altro agente sullo stesso progetto. Ecco cosa è successo dopo il tuo ultimo intervento:\n\n${context}\n\n---\n\nNuova richiesta dell'utente:\n${request}`
+          ? `Contesto: ecco il riassunto o i messaggi precedenti di questa chat che non sono nella sessione corrente:\n\n${context}\n\n---\n\nNuova richiesta dell'utente:\n${request}`
           : request);
         const eventsPath = `${this.dir}/events.jsonl`;
         const cur = await readTextFile(eventsPath);
@@ -464,7 +539,19 @@ export default class AgentChat extends View {
         .when(Boolean(e.title), (el) => el.child(div().text_size(12).text_color(t.dim).child(e.title)))
         .child(div().text_size(11).text_color(t.dim).child(`${who} ricorda tutta la conversazione: scrivi da dove ripartire. Se cambi agente, l'altro vede solo i messaggi di questa chat.`));
     }
+    if (e.t === "compact") {
+      const open = this.expanded?.has(i);
+      const kind = e.auto ? "automatica" : "manuale";
+      const from = e.prevContext ? ` · da ${kTok(e.prevContext)} token` : "";
+      return v_flex().id("m" + i).gap(5).px(10).py(7).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.expanded ??= new Set(); open ? this.expanded.delete(i) : this.expanded.add(i); cx.notify(); })
+        .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim)
+          .child(`${open ? "▾" : "▸"} Contesto di ${who} compattato (${kind}${from}) · nuova sessione`))
+        .when(open, (el) => el.child(div().text_size(12).text_color(t.foreground).child(this.md("cm" + i, e.summary ?? ""))));
+    }
     if (e.t === "done") {
+      if (e.compact && e.ok) return null;
       const bits = [e.ok ? "fatto" : e.stopped ? "interrotto" : "finito con errori", `${e.secs ?? 0}s`];
       if (e.tokens) bits.push(`${Math.round(e.tokens / 100) / 10}k token`);
       return h_flex().id("m" + i).gap(8).items_center().text_size(10.5).text_color(t.dim)
@@ -740,8 +827,8 @@ export default class AgentChat extends View {
         const prev = shown[shown.length - 1];
         if (prev?.t === "tools") prev.list.push(e);
         else shown.push({ t: "tools", agent: e.agent, list: [e] });
-      } else if (["user", "text", "plan", "error", "done", "resumed"].includes(e.t)) {
-        if (e.t === "done") for (let k = shown.length - 1; k >= 0 && shown[k].t !== "user"; k--) if (shown[k].t === "text") { shown[k] = { ...shown[k], last: true }; break; }
+      } else if (["user", "text", "plan", "compact", "error", "done", "resumed"].includes(e.t)) {
+        if (e.t === "done" && !e.compact) for (let k = shown.length - 1; k >= 0 && shown[k].t !== "user"; k--) if (shown[k].t === "text") { shown[k] = { ...shown[k], last: true }; break; }
         shown.push(e);
       }
     }
@@ -751,7 +838,7 @@ export default class AgentChat extends View {
       items.push(v_flex().id("live").gap(4).pr(30)
         .child(h_flex().gap(6).items_center().text_size(11).text_color(t.working)
           .child(AGENTS[this.runningAgent]?.icon() ?? div())
-          .child(`${AGENTS[this.runningAgent]?.name ?? ""} sta lavorando · ${secs}s`))
+          .child(`${this.runningCompact ? "Compatto il contesto di " : ""}${AGENTS[this.runningAgent]?.name ?? ""}${this.runningCompact ? "" : " sta lavorando"} · ${secs}s`))
         .when(Boolean(this.live.trim()), (el) => el.child(div().text_size(13).text_color(t.foreground).child(this.md("live-md", this.live)))));
     }
     if (items.length !== this.lastCount || this.running) {
@@ -883,16 +970,74 @@ export default class AgentChat extends View {
     return this.pill("dict", t, d.status === "transcribing" ? "Trascrivo…" : "Avvio…", false, t.accent, () => {}, false);
   }
 
-  // Branch del worktree · contesto della chat · quota Claude · token Gemini di oggi
+  // Attiva o disattiva l'auto-compact dal dial nella barra di stato e salva la scelta in harness.json.
+  toggleAutoCompact(cx) {
+    const next = !isAutoCompactEnabled(this.config, this.agent);
+    this.config = { ...this.config, autoCompact: next };
+    if (next && compactThreshold(this.config, this.agent) === 0) {
+      const prev = this.config.compactAt;
+      const map = prev && typeof prev === "object" ? { ...prev } : { ...DEFAULT_COMPACT_AT };
+      map[this.agent] = DEFAULT_COMPACT_AT[this.agent] ?? 120000;
+      this.config.compactAt = map;
+    }
+    const at = Date.now();
+    this.lastAutoCompactSync = at;
+    setShared(AUTO_COMPACT_SYNC, { value: next, at });
+    cx.spawn(async () => {
+      try {
+        const path = `${appHome()}/harness.json`;
+        const cur = await readTextFile(path);
+        await writeTextFile(path, patchAutoCompactJson(cur, next), cur);
+      } catch (e) {
+        notify({ title: "Non riesco a salvare harness.json", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  syncAutoCompact(cx) {
+    const s = shared(AUTO_COMPACT_SYNC);
+    if (!s || typeof s.value !== "boolean" || !s.at || s.at <= this.lastAutoCompactSync) return;
+    this.lastAutoCompactSync = s.at;
+    if (this.config.autoCompact !== s.value) {
+      this.config = { ...this.config, autoCompact: s.value };
+      cx.notify();
+    }
+  }
+
+  autoCompactDial(t) {
+    const on = isAutoCompactEnabled(this.config, this.agent);
+    return h_flex().id("auto-compact-dial").gap(5).items_center().flex_none().cursor_pointer()
+      .px(5).py(1).rounded(5)
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { cx.stop_propagation(); this.toggleAutoCompact(cx); cx.notify(); })
+      .child(div().text_size(10.5).text_color(on ? t.foreground : t.dim).child("Auto-compact"))
+      .child(h_flex().w(24).h(13).px(2).items_center().rounded(7).flex_none()
+        .bg(on ? t.accent : t.raised)
+        .border_1().border_color(on ? t.accent : t.border)
+        .when(on, (el) => el.justify_end())
+        .when(!on, (el) => el.justify_start())
+        .child(div().w(8).h(8).rounded(4).bg(on ? "#ffffff" : t.dim)));
+  }
+
+  // Branch del worktree · contesto della chat (con soglia auto-compact, dial e pulsante Compatta) · quota Claude · token Gemini di oggi
   statusRow(t) {
     const bits = [];
     if (this.wt) bits.push({ text: `worktree · ${this.wt.branch}`, hot: false });
-    const lastDone = [...this.events].reverse().find((e) => e.t === "done" && e.agent === this.agent && e.context);
-    if (lastDone) bits.push({ text: `contesto ${AGENTS[this.agent]?.name ?? ""} ${kTok(lastDone.context)}`, hot: false });
+    const ctx = latestContext(this.events, this.agent);
+    const limit = compactThreshold(this.config, this.agent);
+    if (ctx) {
+      const cap = limit ? ` / ${kTok(limit)}` : "";
+      bits.push({ text: `contesto ${AGENTS[this.agent]?.name ?? ""} ${kTok(ctx)}${cap}`, hot: Boolean(limit && ctx >= limit * 0.8) });
+    }
     bits.push(...quotaLine(this.quota));
-    if (!bits.length) return div();
-    const row = h_flex().gap(10).items_center().text_size(10.5).overflow_hidden();
+    const showCompact = !this.running && canCompact(this.events, this.agent);
+    const row = h_flex().gap(8).items_center().text_size(10.5).overflow_hidden();
     bits.forEach((b, i) => row.child(div().flex_none().text_color(b.hot ? t.blocked : t.dim).child((i ? "· " : "") + b.text)));
+    row.child(div().flex_1());
+    row.child(this.autoCompactDial(t));
+    if (showCompact) {
+      row.child(this.smallButton("compact-btn", t, "Compatta", (cx) => this.compact(cx)));
+    }
     return row;
   }
 }

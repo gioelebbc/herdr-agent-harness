@@ -1,5 +1,10 @@
 {
   "agents": ["claude", "gemini"],
   "defaultAgent": "claude",
-  "defaultMode": "plan"
+  "defaultMode": "plan",
+  "autoCompact": true,
+  "compactAt": {
+    "claude": 120000,
+    "gemini": 250000
+  }
 }

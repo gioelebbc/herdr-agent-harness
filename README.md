@@ -1,6 +1,6 @@
 # Herdr agent harness
 
-Un harness per lavorare con **Claude Code** e **Gemini (Antigravity CLI)** dentro [Herdr](https://herdr.dev), senza stare nel terminale: chat con scelta dell'agente e della modalità, task list e piani in Markdown condivisi tra i due agenti, PR e CI, cronologia delle sessioni, skill e MCP comuni, dettatura vocale locale.
+Un harness per lavorare con **Claude Code** e **Gemini (Antigravity CLI)** dentro [Herdr](https://herdr.dev), senza stare nel terminale: chat con scelta dell'agente e della modalità, compattazione manuale e automatica del contesto, task list e piani in Markdown condivisi tra i due agenti, PR e CI, cronologia delle sessioni, skill e MCP comuni, dettatura vocale locale.
 
 Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del cliente, legali, di costo) ma vuole lo stesso modo di lavorare ovunque.
 
@@ -23,6 +23,7 @@ Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del clien
 | **Skill e MCP** | Una sola fonte nel progetto: `.agents/skills/` (Gemini le legge da lì, Claude tramite link in `.claude/skills/`) e `.agents/mcp.json` (copiato in `.mcp.json` per Claude e in un plugin di progetto per Gemini). Niente nelle configurazioni globali. |
 | **Comandi rapidi** (⌘⇧K) | Stato e pulsanti per i servizi locali: dashboard di revisione, giro di request-loop, account di Claude Swap, Docker, ambiente di sviluppo. Solo macOS. |
 | **Revisione** (⌘⇧R) | Le richieste di request-loop da provare o da rilasciare; se la dashboard è spenta la accende prima di aprirla. |
+| **Compattazione contesto** | Pulsante **Compatta** nella barra di stato della chat (o comando `agent-chat.compact` dalla palette) e **auto-compact** oltre una soglia di token configurabile (default: 120k Claude, 250k Gemini), con uno switch on/off nella stessa barra. L'agente corrente scrive un handoff compatto in modalità Piano, la sessione si azzera e il turno successivo riparte pulito. |
 | **Dettatura** (⌘⇧M nella chat) | ffmpeg registra, whisper.cpp trascrive sul tuo computer: l'audio non esce e viene cancellato subito. |
 
 ### Regole condivise tra agenti
@@ -32,7 +33,7 @@ Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del clien
 - `AGENTS.md` con un blocco di regole comuni (task list, piani, changelog, skill e MCP), aggiornabile;
 - `CLAUDE.md` che importa `AGENTS.md` (`@AGENTS.md`), così Claude e Gemini leggono le stesse regole;
 - `CHANGELOG.md`, `.agents/TASKS.md`, `.agents/plans/_template.md`;
-- `.agents/config.json`: `agents` limita gli agenti permessi nel progetto (es. `["gemini"]`), più agente e modalità di default. `repos` (facoltativo) elenca repository collegati condivisi col team, meglio relativi: `["../mio-backend"]`.
+- `.agents/config.json`: `agents` limita gli agenti permessi nel progetto (es. `["gemini"]`), più agente e modalità di default, `autoCompact` (`true`/`false`) e `compactAt` (numero unico o per agente, es. `{"claude": 120000, "gemini": 250000}`; `0` disattiva l'auto-compact). `repos` (facoltativo) elenca repository collegati condivisi col team, meglio relativi: `["../mio-backend"]`.
 
 I repository collegati con "+ Repo" sono personali: stanno in `~/.config/herdr-app/repos.json` (progetto → cartelle), non nel progetto, perché i percorsi cambiano da un computer all'altro. Nella chat compaiono come etichette; quelli di `.agents/config.json` hanno "team" e non si scollegano da lì.
 
@@ -68,6 +69,13 @@ Gemini, tre modi:
 - Per scegliere un modello preciso: `"run": ["agy", "--model", "<modello>"]` (`agy models` li elenca).
 
 Per codice di clienti o aziendale controlla i termini di Google sull'uso dei dati del tipo di account che usi: un account personale non ha le stesse garanzie di Vertex.
+
+### Compattazione del contesto (manuale e automatica)
+
+Nella barra di stato della chat compare il contesto corrente accanto alla soglia (es. `contesto Claude 96k / 120k`, evidenziato dall'80% in poi), il pulsante **Compatta** e lo switch **Auto-compact**:
+
+- **Manuale**: clicca **Compatta** (o cerca «Compatta il contesto» nella palette). L'agente corrente, in sola lettura (Piano), scrive un handoff strutturato (obiettivo, decisioni, file toccati, prossimo passo); la vecchia sessione viene chiusa e il turno successivo riparte da una sessione nuova con il solo handoff. Se la compattazione fallisce o la interrompi con `Esc`, la sessione precedente resta intatta.
+- **Automatica**: al termine di un turno normale, se il contesto supera `compactAt` (default `120000` token per Claude e `250000` per Gemini), la compattazione parte da sola. Lo switch **Auto-compact** (o il comando `agent-chat.toggle-auto-compact`) la accende e la spegne al volo, per tutte le chat aperte; la scelta si salva in `~/.config/herdr-app/harness.json`. Le soglie si regolano in `.agents/config.json` del progetto o in `~/.config/herdr-app/harness.json` (il file del progetto ha precedenza).
 
 ### Comandi rapidi e Revisione
 
@@ -105,7 +113,7 @@ Opzioni in `dictation.json` (vedi `examples/dictation.json`): `device` (nome o i
 - **`harness/agents-setup.mjs`**: skill e MCP condivisi (scan, condivisione, allineamento).
 - **`harness/dictate.mjs`**: registra e trascrive.
 - **`harness/copy-rich.mjs`**: Markdown → HTML negli appunti (macOS; altrove solo testo). `--html` stampa l'HTML.
-- **`mods/`**: le interfacce in Herdr (`agent-chat`, `agent-tasks`, `agent-setup`, `plan-view` = lettore di file e piani, `progetti`, `rapidi`, `revisione`, `files-md` = copia del pannello Files di Herdr che mostra il Markdown formattato e carica file).
+- **`mods/`**: le interfacce in Herdr (`agent-chat` + `compact.js`, `agent-tasks`, `agent-setup`, `plan-view` = lettore di file e piani, `progetti`, `rapidi`, `revisione`, `files-md` = copia del pannello Files di Herdr che mostra il Markdown formattato e carica file).
 - **`layouts/harness.json`**: il layout `main` di Herdr con la colonna Task a destra e `files-md` al posto di `files`.
 
 I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config/herdr-app/data/` e non sono nel repository.
@@ -123,6 +131,12 @@ I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config
 ## Aggiornare il repository dalla tua configurazione
 
 Se modifichi i file direttamente in `~/.config/herdr-app`, `./export.sh` li riporta qui. Metti in `.export-blocklist` (escluso da git) le parole che non devono finire online, es. il nome della tua azienda: se compaiono, lo script si ferma.
+
+## Test
+
+```sh
+node --test tests/*.test.mjs
+```
 
 ## Licenza e attribuzioni
 

@@ -3,11 +3,12 @@
 // scrive eventi semplici che il mod agent-chat di Herdr legge.
 //
 // Uso: node runner.mjs --agent claude|gemini --mode plan|edits|auto
-//        --cwd <progetto> --dir <cartella-chat> --prompt-file <file> [--session <id>]
+//        --cwd <progetto> --dir <cartella-chat> --prompt-file <file>
+//        [--session <id>] [--compact 1] [--auto 1] [--prev-context <n>]
 //
 // In <dir>:
 //   events.jsonl  una riga JSON per evento (aggiunte in coda):
-//                 {t:"start"|"session"|"text"|"tool"|"plan"|"done"|"error", ...}
+//                 {t:"start"|"session"|"text"|"tool"|"plan"|"compact"|"done"|"error", ...}
 //   live.txt      testo che l'agente sta scrivendo adesso (sovrascritto)
 //   run.pid       pid di questo processo finché gira
 import fs from "node:fs";
@@ -16,7 +17,11 @@ import { spawn } from "node:child_process";
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, "")] = process.argv[i + 1];
-const { agent, mode = "plan", dir, session } = args;
+const { agent, dir, session } = args;
+const isCompact = args.compact === "1" || args.compact === "true";
+const isAutoCompact = args.auto === "1" || args.auto === "true";
+const prevContext = Number(args["prev-context"] || 0) || 0;
+const mode = isCompact ? "plan" : (args.mode ?? "plan");
 const cwd = fs.realpathSync(args.cwd);
 const prompt = fs.readFileSync(args["prompt-file"], "utf8");
 
@@ -27,10 +32,14 @@ const started = Date.now();
 
 const emit = (e) => fs.appendFileSync(eventsPath, JSON.stringify({ ...e, agent, at: Date.now() }) + "\n");
 let live = "", liveTimer = null;
+const compactChunks = [];
 const flushLive = () => { liveTimer = null; fs.writeFileSync(livePath, live); };
 const setLive = (text) => { live = text; if (!liveTimer) liveTimer = setTimeout(flushLive, 120); };
 const endText = () => {
-  if (live.trim()) emit({ t: "text", text: live.trim() });
+  if (live.trim()) {
+    if (isCompact) compactChunks.push(live.trim());
+    else emit({ t: "text", text: live.trim() });
+  }
   live = ""; if (liveTimer) clearTimeout(liveTimer); liveTimer = null; fs.writeFileSync(livePath, "");
 };
 
@@ -104,7 +113,7 @@ if (agent === "claude") {
 
 fs.writeFileSync(pidPath, String(process.pid));
 fs.writeFileSync(livePath, "");
-emit({ t: "start", mode });
+emit(isCompact ? { t: "start", mode, compact: true, auto: isAutoCompact } : { t: "start", mode });
 
 const child = spawn(cmd, argv, { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
 let stopping = false; // Esc o Stop: claude esce con 143 invece che con un segnale
@@ -114,7 +123,24 @@ function finish(e) {
   if (finished) return;
   finished = true;
   endText();
-  emit({ t: "done", secs: Math.round((Date.now() - started) / 1000), ...e });
+  const secs = Math.round((Date.now() - started) / 1000);
+  if (isCompact) {
+    const summary = compactChunks.join("\n\n").trim();
+    if (e.ok && summary) {
+      emit({
+        t: "compact",
+        summary,
+        prevContext: prevContext || lastContext || undefined,
+        auto: isAutoCompact,
+      });
+      emit({ t: "done", secs, ...e, compact: true, auto: isAutoCompact });
+    } else {
+      if (e.ok && !summary) emit({ t: "error", text: "Compattazione non riuscita: l'agente non ha restituito un riassunto." });
+      emit({ t: "done", secs, ...e, ok: false, compact: true, auto: isAutoCompact });
+    }
+    return;
+  }
+  emit({ t: "done", secs, ...e });
 }
 
 // Quota condivisa tra le chat: data/agent-chat/quota.json
@@ -140,7 +166,7 @@ function onClaude(m) {
     return;
   }
   if (m.type === "assistant" && !m.parent_tool_use_id && m.message?.usage) lastContext = Math.max(contextOf(m.message.usage), 0) || lastContext;
-  if (m.type === "system" && m.subtype === "init") emit({ t: "session", id: m.session_id, model: m.model });
+  if (m.type === "system" && m.subtype === "init") { if (!isCompact) emit({ t: "session", id: m.session_id, model: m.model }); }
   else if (m.type === "stream_event") {
     const ev = m.event;
     if (ev?.type === "content_block_delta" && ev.delta?.type === "text_delta") setLive(live + ev.delta.text);
@@ -157,14 +183,14 @@ function onClaude(m) {
       }
     }
   } else if (m.type === "result") {
-    if (claudePlanFile && fs.existsSync(claudePlanFile)) emit({ t: "plan", text: fs.readFileSync(claudePlanFile, "utf8") });
+    if (!isCompact && claudePlanFile && fs.existsSync(claudePlanFile)) emit({ t: "plan", text: fs.readFileSync(claudePlanFile, "utf8") });
     if (m.is_error && m.result) emit({ t: "error", text: clip(m.result, 2000) });
     finish({ ok: !m.is_error, tokens: (m.usage?.input_tokens ?? 0) + (m.usage?.output_tokens ?? 0), context: lastContext || undefined });
   }
 }
 
 function onGemini(m) {
-  if (m.event === "init") emit({ t: "session", id: m.conversation_id, model: m.init?.model });
+  if (m.event === "init") { if (!isCompact) emit({ t: "session", id: m.conversation_id, model: m.init?.model }); }
   else if (m.event === "step_update") {
     const s = m.step_update;
     if (s.step_type === "agent_response" && s.usage) lastContext = (s.usage.input_tokens ?? 0) + (s.usage.cache_read_tokens ?? 0) || lastContext;
@@ -181,7 +207,7 @@ function onGemini(m) {
     const r = m.result ?? {};
     if (!sawText && !live.trim() && r.response) { live = r.response; sawText = true; }
     endText();
-    if (geminiPlanFile && fs.existsSync(geminiPlanFile)) emit({ t: "plan", text: fs.readFileSync(geminiPlanFile, "utf8") });
+    if (!isCompact && geminiPlanFile && fs.existsSync(geminiPlanFile)) emit({ t: "plan", text: fs.readFileSync(geminiPlanFile, "utf8") });
     // Permesso negato e nessuna risposta: senza questo la chat resterebbe vuota.
     const denied = [...new Set((r.denied_actions ?? []).map((a) => a.display_name ?? a.action))];
     if (denied.length && !sawText) emit({ t: "error", text: `Gemini si è fermato: permesso negato per ${denied.join(", ")}. ${mode === "auto" ? "Riprova: se succede ancora, usa Gemini nel terminale." : `In ${mode === "plan" ? "Piano" : "Modifiche"} non può farlo: passa ad Auto (⇧Tab) e rimanda il messaggio.`}` });

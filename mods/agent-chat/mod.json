@@ -2,6 +2,8 @@
   "place": "none",
   "title": "Chat agente",
   "palette": [
-    { "title": "Nuova chat con l'agente (progetto attuale)", "command": "agent-tasks.new-chat", "words": "chat claude gemini agente" }
+    { "title": "Nuova chat con l'agente (progetto attuale)", "command": "agent-tasks.new-chat", "words": "chat claude gemini agente" },
+    { "title": "Compatta il contesto della chat corrente", "command": "agent-chat.compact", "words": "compatta compact contesto token riassunto" },
+    { "title": "Attiva o disattiva auto-compact nella chat", "command": "agent-chat.toggle-auto-compact", "words": "auto compact compatta soglia toggle dial" }
   ]
 }
