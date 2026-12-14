@@ -112,8 +112,28 @@ export default class AgentChat extends View {
     this.hasHarness = true;
     this.input = TextareaState.new({ placeholder: "Scrivi all'agente…  (Invio invia · ⇧Invio a capo · ⇧Tab cambia modalità · @ cita un file)", value: p.draft ?? "" });
     this.input.set_auto_grow(2, 12);
-    // Invio e ⇧Invio li gestisce on_key_down della radice: niente "submit" qui, che partirebbe con ⇧Invio.
-    this.input.on("change", (_e, cx) => this.updateMention(cx));
+    // Invio invia, ⇧Invio va a capo. La Textarea di Herdr fa il contrario (Invio = a capo, ⇧Invio e
+    // ⌘Invio = "submit") e tiene per sé quei tasti: on_key_down della chat non li vede mai. Quindi:
+    // 1) scorciatoie nostre più forti nel contesto "AgentChatComposer > Input" (vedi composer);
+    // 2) riserva: se comunque Invio inserisce un a capo, change lo toglie e invia (plainEnter);
+    // 3) "submit" con shift = a capo, senza = invia (⌘Invio).
+    this.input.on("submit", (e, cx) => { if (e.shift) this.newline(); else this.enterKey(cx); cx.notify(); });
+    this.input.on("change", (_e, cx) => { if (!this.plainEnter(cx)) this.updateMention(cx); });
+    this.lastValue = this.input.value();
+    const KEYS = Symbol.for("agent-chat.keys.v1");
+    if (!globalThis[KEYS]) {
+      try {
+        cx.bind_keys([
+          { keystroke: "enter", action: "agent_chat_enter", context: "AgentChatComposer > Input" },
+          { keystroke: "shift-enter", action: "agent_chat_newline", context: "AgentChatComposer > Input" },
+          { keystroke: "up", action: "agent_chat_up", context: "AgentChatComposer > Input" },
+          { keystroke: "down", action: "agent_chat_down", context: "AgentChatComposer > Input" },
+          { keystroke: "tab", action: "agent_chat_tab", context: "AgentChatComposer > Input" },
+          { keystroke: "escape", action: "agent_chat_escape", context: "AgentChatComposer > Input" },
+        ]);
+        globalThis[KEYS] = true;
+      } catch {}
+    }
     this.mention = null; // { start, query, sel, items } mentre si scrive @…
     this.openedAt = Date.now();
     this.input.focus();
@@ -589,6 +609,44 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
+  // Invio: con l'elenco @ aperto inserisce il file, altrimenti invia.
+  enterKey(cx) {
+    if (this.mention?.items.length) this.acceptMention(this.mention.items[this.mention.sel], cx);
+    else this.send(cx);
+  }
+
+  newline() {
+    const v = this.input.value(), r = this.input.selected_range();
+    this.ownValue = v.slice(0, r.start) + "\n" + v.slice(r.end);
+    this.input.replace("\n");
+  }
+
+  // Frecce, Tab, Esc: servono all'elenco @ se è aperto, altrimenti tornano alla Textarea.
+  mentionAction(key, cx) {
+    if (!this.mention || (!this.mention.items.length && key !== "escape")) { cx.propagate(); return; }
+    this.mentionKey({ key, modifiers: {} }, cx);
+  }
+
+  // Riserva: un solo "\n" appena inserito al cursore, non da noi, è un Invio semplice: lo tolgo e invio.
+  plainEnter(cx) {
+    const v = this.input.value(), prev = this.lastValue ?? "";
+    this.lastValue = v;
+    if (this.ownValue !== undefined && this.ownValue !== null) {
+      const own = this.ownValue === v;
+      this.ownValue = null;
+      if (own) return false;
+    }
+    const r = this.input.selected_range();
+    if (v.length !== prev.length + 1 || r.start !== r.end || v[r.start - 1] !== "\n" || v.slice(0, r.start - 1) + v.slice(r.start) !== prev) return false;
+    this.ownValue = prev;
+    this.lastValue = prev;
+    this.input.set_value(prev);
+    this.input.set_selected_range({ start: r.start - 1, end: r.start - 1 });
+    this.enterKey(cx);
+    cx.notify();
+    return true;
+  }
+
   // Tasti mentre l'elenco è aperto: frecce, Invio/Tab inseriscono, Esc chiude. true = gestito.
   mentionKey(e, cx) {
     const m = this.mention, n = m.items.length, mods = e.modifiers;
@@ -700,6 +758,8 @@ export default class AgentChat extends View {
       this.lastCount = items.length;
       if (items.length) this.scroll.scroll_to_item(items.length - 1);
     }
+    // set_value (dettatura, invio, bozza) non manda "change": plainEnter confronta col testo all'ultimo disegno.
+    this.lastValue = this.input.value();
     const mode = MODES.find((m) => m.key === this.mode) ?? MODES[0];
     const empty = !shown.length && !this.running;
 
@@ -707,8 +767,7 @@ export default class AgentChat extends View {
       .on_key_down((e, cx) => {
         if (this.mention && this.mentionKey(e, cx)) return;
         if (e.key === "tab" && e.modifiers.shift) { this.cycleMode(); cx.stop_propagation(); cx.notify(); }
-        else if (e.key === "enter" && e.modifiers.shift && !e.modifiers.platform && !e.modifiers.control && !e.modifiers.alt) { this.input.replace("\n"); cx.stop_propagation(); cx.notify(); }
-        else if (e.key === "enter" && !e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt) { this.send(cx); cx.stop_propagation(); }
+        else if (e.key === "enter" && e.modifiers.platform) { this.send(cx); cx.stop_propagation(); }
         else if (e.key === "escape" && this.dict?.status === "recording") { this.cancelDictation(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "escape" && this.running) { this.stop(cx); cx.stop_propagation(); }
         else if (e.key === "m" && e.modifiers.platform && e.modifiers.shift) { this.toggleDictation(cx); cx.stop_propagation(); }
@@ -740,6 +799,13 @@ export default class AgentChat extends View {
       .child(v_flex().flex_none().px(14).pt(8).pb(12).gap(8).border_t_1().border_color(t.border).bg(t.chrome)
         .when(Boolean(this.mention), (el) => el.child(this.mentionList(t)))
         .child(div().rounded(8).border_1().border_color(t[mode.color] ?? t.accent).bg(t.background).px(4).py(2)
+          .key_context("AgentChatComposer")
+          .on_action("agent_chat_enter", (_e, cx) => { this.enterKey(cx); cx.notify(); })
+          .on_action("agent_chat_newline", (_e, cx) => { this.newline(); cx.notify(); })
+          .on_action("agent_chat_up", (_e, cx) => this.mentionAction("up", cx))
+          .on_action("agent_chat_down", (_e, cx) => this.mentionAction("down", cx))
+          .on_action("agent_chat_tab", (_e, cx) => this.mentionAction("tab", cx))
+          .on_action("agent_chat_escape", (_e, cx) => this.mentionAction("escape", cx))
           .child(Textarea.new(this.input).w_full().text_size(13).text_color(t.foreground)))
         .child(h_flex().gap(6).items_center()
           .children(Object.entries(AGENTS).map(([k, a]) => this.pill("ag-" + k, t, a.name, this.agent === k, t.accent, () => { this.agent = k; }, allowed.includes(k) && !this.running, a.icon())))
