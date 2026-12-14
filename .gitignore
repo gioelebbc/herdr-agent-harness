@@ -7,3 +7,5 @@
 /repos.json
 data/
 *.bin
+gpui-kit.d.ts
+jsconfig.json
