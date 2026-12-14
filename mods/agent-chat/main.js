@@ -15,9 +15,9 @@ const AGENTS = {
   gemini: { name: "Gemini", icon: () => svg("icons/gemini.svg").size(13).text_color("#8e75b2") },
 };
 const MODES = [
-  { key: "plan", name: "Piano", hint: "legge e propone, non modifica", color: "ansi4" },
-  { key: "edits", name: "Modifiche", hint: "modifica i file, comandi limitati", color: "ansi3" },
-  { key: "auto", name: "Auto", hint: "modifica ed esegue comandi da solo", color: "ansi1" },
+  { key: "plan", name: "Piano", hint: "legge ovunque e propone, non modifica", color: "ansi4" },
+  { key: "edits", name: "Modifiche", hint: "legge e modifica file ovunque, niente comandi", color: "ansi3" },
+  { key: "auto", name: "Auto", hint: "tutti i permessi: file, comandi, rete", color: "ansi1" },
 ];
 const tilde = (p) => (p && p.startsWith(home() + "/") ? "~" + p.slice(home().length) : p);
 const baseName = (p) => (p ?? "").replace(/\/+$/, "").split("/").pop();

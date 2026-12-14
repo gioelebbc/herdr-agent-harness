@@ -95,8 +95,11 @@ Opzioni in `dictation.json` (vedi `examples/dictation.json`): `device` (nome o i
 
 ## Come funziona
 
-- **`harness/runner.mjs`**: un turno di chat. Lancia `claude -p --output-format stream-json` o `agy -p --output-format stream-json` in background e scrive eventi semplici (`events.jsonl`) che la chat legge. Modalità: Piano → `plan`, Modifiche → `acceptEdits` / `accept-edits`, Auto → `auto`.
-  Senza terminale nessuno può approvare un permesso: fuori da Piano il runner autorizza solo gli MCP del progetto, per quella sessione (`--allowedTools` per Claude, `--settings` per Gemini).
+- **`harness/runner.mjs`**: un turno di chat. Lancia `claude -p --output-format stream-json` o `agy -p --output-format stream-json` in background e scrive eventi semplici (`events.jsonl`) che la chat legge. Modalità: Piano → `plan`, Modifiche → `acceptEdits` / `accept-edits`, Auto → `bypassPermissions` (Claude) / `auto` + `--dangerously-skip-permissions` (Gemini).
+  Senza terminale nessuno può approvare un permesso, quindi il runner dà a ogni modalità i permessi che le servono, solo per quella sessione (`--allowedTools` per Claude, `--settings` per Gemini):
+  - **Piano**: legge file ovunque e pagine web (`Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch` / `read_file(*)`, `read_url(*)`), non modifica.
+  - **Modifiche**: in più modifica file ovunque (`Edit`, `Write` / `write_file(*)`) e usa gli MCP del progetto; niente comandi.
+  - **Auto**: tutto senza chiedere: comandi, file, rete, MCP, anche fuori dalla sandbox di agy (Docker, cartelle come `~/Desktop`, altri repository).
 - **`harness/init-project.mjs`**: installa i file condivisi in un progetto.
 - **`harness/sessions.mjs`**: cronologia; legge solo inizio e fine dei file di sessione.
 - **`harness/agents-setup.mjs`**: skill e MCP condivisi (scan, condivisione, allineamento).
@@ -110,7 +113,7 @@ I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config
 ## Limiti noti
 
 - In modalità Modifiche gli agenti non possono lanciare comandi (test, lint): non c'è un terminale per approvarli. Auto li lancia tutti.
-- Gemini in Auto: il runner autorizza tutti i comandi (`command(*)`, solo per quella sessione), anche fuori dalla sandbox di agy: Docker, rete, cartelle come `~/Desktop`. Senza questa regola decide un controllo automatico di agy che a volte rifiuta (es. script con scanner di sicurezza) e in chat nessuno può approvare. Con alcuni account Google la modalità auto non c'è: l'harness usa `accept-edits` con la stessa regola. In Modifiche i comandi restano rifiutati, come per Claude.
+- Permessi ampi per scelta: in Auto Claude e Gemini fanno tutto senza chiedere, come nel terminale con `--dangerously-skip-permissions`. Usalo su progetti di cui ti fidi; per lavorare con cautela resta in Piano o Modifiche. Con alcuni account Google la modalità auto di agy non c'è: l'harness usa `accept-edits` con le stesse regole.
 - Il limite di agenti di `.agents/config.json` vale per chat e pannelli, non per il menu "+" di Herdr.
 - La quota Claude si aggiorna solo quando gira una chat.
 - I repository collegati valgono per le chat, non per i terminali aperti da ⌘O (lì: `claude --add-dir <cartella>`).

@@ -49,9 +49,23 @@ function toolDetail(input) {
 const programs = (() => { try { return JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(new URL(import.meta.url).pathname)), "programs.json"), "utf8")).programs ?? {}; } catch { return {}; } })();
 const runOf = (k, def) => (Array.isArray(programs[k]?.run) && programs[k].run.length ? programs[k].run : [def]);
 
+// Permessi di default, per scelta dell'utente (in chat nessuno può approvare una richiesta):
+//   Piano    = legge file ovunque e pagine web, non modifica niente;
+//   Modifiche = in più modifica file ovunque, ma non esegue comandi;
+//   Auto     = tutto, senza chiedere (Claude bypassPermissions, Gemini --dangerously-skip-permissions).
 const MODES = {
-  claude: { plan: "plan", edits: "acceptEdits", auto: "auto" },
+  claude: { plan: "plan", edits: "acceptEdits", auto: "bypassPermissions" },
   gemini: { plan: "plan", edits: "accept-edits", auto: "auto" },
+};
+const CLAUDE_ALLOW = {
+  plan: ["Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch"],
+  edits: ["Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Edit", "MultiEdit", "Write", "NotebookEdit"],
+  auto: [],
+};
+const GEMINI_ALLOW = {
+  plan: ["read_file(*)", "read_url(*)"],
+  edits: ["read_file(*)", "read_url(*)", "write_file(*)"],
+  auto: ["read_file(*)", "read_url(*)", "write_file(*)", "command(*)", "execute_url(*)", "mcp(*)"],
 };
 // Alcuni account Google non hanno la modalità auto: agy ripiega su una che non può nemmeno
 // modificare file. Al primo avviso lo segno, e da lì "Auto" usa accept-edits.
@@ -69,18 +83,19 @@ if (agent === "claude") {
   if (session) argv.push("--resume", session);
   for (const d of addDirs) argv.push("--add-dir", d);
   const mcp = mode === "plan" ? [] : mcpNames(".mcp.json");
-  if (mcp.length) argv.push("--allowedTools", mcp.map((n) => `mcp__${n}`).join(","));
+  const allowed = [...CLAUDE_ALLOW[mode], ...mcp.map((n) => `mcp__${n}`)];
+  if (allowed.length) argv.push("--allowedTools", allowed.join(","));
 } else if (agent === "gemini") {
   [cmd, ...pre] = runOf("gemini", "agy");
   argv = [...pre, "-p", prompt, "--output-format", "stream-json", "--mode", MODES.gemini[mode]];
   if (session) argv.push("--conversation", session);
   for (const d of addDirs) argv.push("--add-dir", d);
   const mcp = mode === "plan" ? [] : mcpNames(".agents/plugins/progetto/mcp_config.json");
-  const allow = mcp.map((n) => `mcp(progetto_${n}/*)`);
-  // Auto = tutti i comandi, anche fuori dalla sandbox di agy (Docker, rete, cartelle come ~/Desktop),
-  // per scelta dell'utente: senza questa regola decide un controllo automatico di agy che a volte nega
-  // (es. script con scanner di sicurezza) e in chat nessuno può approvare. Vale solo per questa sessione.
-  if (mode === "auto") allow.push("command(*)");
+  const allow = [...GEMINI_ALLOW[mode], ...mcp.map((n) => `mcp(progetto_${n}/*)`)];
+  // Auto = tutto, anche fuori dalla sandbox di agy (Docker, rete, file di altri repo): senza, decide un
+  // controllo automatico di agy che a volte nega, e in chat nessuno può approvare. Solo per questa sessione.
+  // Con il ripiego accept-edits (account senza auto) le regole sopra coprono comunque comandi e file.
+  if (mode === "auto") argv.push("--dangerously-skip-permissions");
   if (allow.length) argv.push("--settings", JSON.stringify({ permissions: { allow } }));
 } else {
   emit({ t: "error", text: `Agente sconosciuto: ${agent}` });
@@ -169,7 +184,7 @@ function onGemini(m) {
     if (geminiPlanFile && fs.existsSync(geminiPlanFile)) emit({ t: "plan", text: fs.readFileSync(geminiPlanFile, "utf8") });
     // Permesso negato e nessuna risposta: senza questo la chat resterebbe vuota.
     const denied = [...new Set((r.denied_actions ?? []).map((a) => a.display_name ?? a.action))];
-    if (denied.length && !sawText) emit({ t: "error", text: `Gemini si è fermato: permesso negato per ${denied.join(", ")}. In chat nessuno può approvarlo: aggiungi una regola "allow" in ~/.gemini/antigravity-cli/settings.json, oppure usa Gemini nel terminale.` });
+    if (denied.length && !sawText) emit({ t: "error", text: `Gemini si è fermato: permesso negato per ${denied.join(", ")}. ${mode === "auto" ? "Riprova: se succede ancora, usa Gemini nel terminale." : `In ${mode === "plan" ? "Piano" : "Modifiche"} non può farlo: passa ad Auto (⇧Tab) e rimanda il messaggio.`}` });
     const ok = r.status === "SUCCESS";
     if (!ok) emit({ t: "error", text: clip(r.error ?? r.status ?? "Errore", 2000) });
     const today = new Date().toISOString().slice(0, 10);
