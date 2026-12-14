@@ -110,9 +110,9 @@ export default class AgentChat extends View {
     this.live = "";
     this.running = false;
     this.hasHarness = true;
-    this.input = TextareaState.new({ placeholder: "Scrivi all'agente…  (⌘Invio invia · ⇧Tab cambia modalità)", value: p.draft ?? "" });
+    this.input = TextareaState.new({ placeholder: "Scrivi all'agente…  (Invio invia · ⇧Invio a capo · ⇧Tab cambia modalità · @ cita un file)", value: p.draft ?? "" });
     this.input.set_auto_grow(2, 12);
-    this.input.on("submit", (_e, cx) => this.send(cx));
+    // Invio e ⇧Invio li gestisce on_key_down della radice: niente "submit" qui, che partirebbe con ⇧Invio.
     this.input.on("change", (_e, cx) => this.updateMention(cx));
     this.mention = null; // { start, query, sel, items } mentre si scrive @…
     this.openedAt = Date.now();
@@ -707,7 +707,8 @@ export default class AgentChat extends View {
       .on_key_down((e, cx) => {
         if (this.mention && this.mentionKey(e, cx)) return;
         if (e.key === "tab" && e.modifiers.shift) { this.cycleMode(); cx.stop_propagation(); cx.notify(); }
-        else if (e.key === "enter" && e.modifiers.platform) { this.send(cx); cx.stop_propagation(); }
+        else if (e.key === "enter" && e.modifiers.shift && !e.modifiers.platform && !e.modifiers.control && !e.modifiers.alt) { this.input.replace("\n"); cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "enter" && !e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt) { this.send(cx); cx.stop_propagation(); }
         else if (e.key === "escape" && this.dict?.status === "recording") { this.cancelDictation(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "escape" && this.running) { this.stop(cx); cx.stop_propagation(); }
         else if (e.key === "m" && e.modifiers.platform && e.modifiers.shift) { this.toggleDictation(cx); cx.stop_propagation(); }
@@ -748,7 +749,7 @@ export default class AgentChat extends View {
           .child(this.dictPill(t))
           .child(this.running
             ? this.pill("stop", t, "Stop (Esc)", true, t.blocked, (cx) => this.stop(cx))
-            : this.pill("send", t, "Invia ⌘↵", true, t.accent, (cx) => this.send(cx))))
+            : this.pill("send", t, "Invia ↵", true, t.accent, (cx) => this.send(cx))))
         .child(this.statusRow(t)));
   }
 
