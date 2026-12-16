@@ -16,7 +16,7 @@ const SECTIONS = [
   { name: "Serve umano", color: "ansi1" },
   { name: "Fatto", color: "ansi2" },
 ];
-const AGENT_NAMES = { claude: "Claude", gemini: "Gemini" };
+const AGENT_NAMES = { claude: "Claude", codex: "Codex", gemini: "Gemini" };
 const today = () => new Date().toISOString().slice(0, 10);
 const baseName = (p) => (p ?? "").replace(/\/+$/, "").split("/").pop();
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -47,8 +47,10 @@ const textSlug = (s) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f
 function quotaBits(q) {
   const out = [];
   const c = q?.claude;
-  if (c?.five_hour) out.push({ text: `5h ${Math.round(c.five_hour.utilization * 100)}%`, hot: c.five_hour.utilization >= 0.8 });
+  if (c?.five_hour) out.push({ text: `Claude 5h ${Math.round(c.five_hour.utilization * 100)}%`, hot: c.five_hour.utilization >= 0.8 });
   if (c?.seven_day) out.push({ text: `7g ${Math.round(c.seven_day.utilization * 100)}%`, hot: c.seven_day.utilization >= 0.8 });
+  const x = q?.codex;
+  if (x && x.date === today() && x.tokens) out.push({ text: `Codex ${Math.round(x.tokens / 1000)}k`, hot: false });
   const g = q?.gemini;
   if (g && g.date === today()) out.push({ text: `Gemini ${Math.round(g.tokens / 1000)}k`, hot: false });
   return out;
@@ -349,7 +351,7 @@ export default class AgentTasks extends View {
     const draft = task
       ? `Lavora al task ${task.id ?? ""} "${task.title}"${task.plan ? ` (piano: ${task.plan})` : ""}. Prima leggi il task e i file collegati, poi proponi un piano.`
       : "";
-    run("tab.new", { space: space?.id, name: task?.id ? `Chat ${task.id}` : "Chat", mod: "agent-chat", props: { folder: this.folder, chat: newId(), mode: "plan", draft } });
+    run("tab.new", { space: space?.id, name: task?.id ? `Chat ${task.id}` : "Chat", mod: "agent-chat", props: { folder: this.folder, chat: newId(), draft } });
   }
 
   // Crea un worktree per il task (branch task/t-012-titolo), segna il task In corso
@@ -374,7 +376,7 @@ export default class AgentTasks extends View {
         });
         const draft = `Lavora al task ${task.id ?? ""} "${task.title}"${task.plan ? ` (piano: ${task.plan})` : ""}. Prima leggi il task e i file collegati, poi proponi un piano.`;
         this.openSpaceFor(path);
-        run("tab.new", { name: `Chat ${task.id ?? ""}`.trim(), mod: "agent-chat", props: { folder: path, chat: newId(), mode: "plan", draft } });
+        run("tab.new", { name: `Chat ${task.id ?? ""}`.trim(), mod: "agent-chat", props: { folder: path, chat: newId(), draft } });
         notify({ title: `Worktree pronto per ${task.id ?? "il task"}`, body: `branch ${branch}`, level: "success", timeout: 5000 });
       } catch (e) {
         notify({ title: "Worktree non creato", body: String(e?.message ?? e), level: "error" });
@@ -576,22 +578,22 @@ export default class AgentTasks extends View {
     const key = section + ":" + task.line;
     const open = this.open === key;
     const color = t[SECTIONS.find((s) => s.name === section).color] ?? t.dim;
-    return v_flex().id("task-" + key).px(10).py(8).gap(6).rounded(8).flex_none()
+    return v_flex().id("task-" + key).w_full().min_w(0).overflow_hidden().px(10).py(8).gap(6).rounded(8).flex_none()
       .bg(open ? t.selected : t.surface).border_1().border_color(open ? t.accent : t.border)
       .hover((s) => s.bg(open ? t.selected : t.hover))
       .on_click((_e, cx) => { this.open = open ? null : key; cx.notify(); })
-      .child(h_flex().gap(6).items_center()
-        .when(Boolean(task.id), (el) => el.child(div().text_size(10.5).text_color(t.dim).flex_none().child(task.id)))
-        .child(div().flex_1().text_size(12.5).text_color(task.done ? t.dim : t.foreground).child(task.title)))
-      .when(Boolean(task.agent || task.plan), (el) => el.child(h_flex().gap(5).flex_wrap()
-        .when(Boolean(task.agent), (el) => el.child(div().px(6).py(1).rounded(8).text_size(10).text_color(t.foreground).bg(t.raised).child("● " + (AGENT_NAMES[task.agent] ?? task.agent))))
-        .when(Boolean(task.plan), (el) => el.child(div().px(6).py(1).rounded(8).text_size(10).text_color(t.dim).bg(t.raised).child("piano: " + baseName(task.plan))))))
-      .when(open && task.notes.length > 0, (el) => el.children(task.notes.map((n, i) => div().id(`n-${key}-${i}`).text_size(11).text_color(t.muted ?? t.dim).child("– " + n))))
+      .child(h_flex().w_full().min_w(0).gap(6).items_start()
+        .when(Boolean(task.id), (el) => el.child(div().pt(2).text_size(10.5).text_color(t.dim).flex_none().child(task.id)))
+        .child(div().flex_1().min_w(0).text_size(12.5).text_color(task.done ? t.dim : t.foreground).child(task.title)))
+      .when(Boolean(task.agent || task.plan), (el) => el.child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
+        .when(Boolean(task.agent), (el) => el.child(div().flex_none().px(6).py(1).rounded(8).text_size(10).text_color(t.foreground).bg(t.raised).child("● " + (AGENT_NAMES[task.agent] ?? task.agent))))
+        .when(Boolean(task.plan), (el) => el.child(div().max_w_full().min_w(0).truncate().px(6).py(1).rounded(8).text_size(10).text_color(t.dim).bg(t.raised).child("piano: " + baseName(task.plan))))))
+      .when(open && task.notes.length > 0, (el) => el.children(task.notes.map((n, i) => div().id(`n-${key}-${i}`).w_full().min_w(0).text_size(11).text_color(t.muted ?? t.dim).child("– " + n))))
       .when(open, (el) => el
-        .child(h_flex().gap(5).flex_wrap()
+        .child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
           .child(this.btn("chat-" + key, t, "Chat su questo task", () => this.openChat({ task }), { bg: t.solid, fg: t.solid_foreground }))
           .when(Boolean(this.git) && !this.git?.worktree && section !== "Fatto", (el) => el.child(this.btn("wt-" + key, t, "Chat in worktree", (cx) => this.startWorktree(task, cx)))))
-        .child(h_flex().gap(4).flex_wrap().items_center()
+        .child(h_flex().w_full().min_w(0).gap(4).flex_wrap().items_center()
           .child(div().text_size(10.5).text_color(t.dim).child("Sposta in"))
           .children(SECTIONS.filter((s) => s.name !== section).map((s) =>
             this.btn(`mv-${key}-${s.name}`, t, s.name, (cx) => this.move(task, s.name, cx), { size: 10.5, px: 6 })))));
@@ -600,10 +602,10 @@ export default class AgentTasks extends View {
   planRow(plan, i, t) {
     const link = this.planTask(plan);
     const status = plan.status ?? (link?.section.name === "Fatto" ? "fatto" : null);
-    return v_flex().id("plan-" + i).px(10).py(8).gap(5).rounded(8).flex_none()
+    return v_flex().id("plan-" + i).w_full().min_w(0).overflow_hidden().px(10).py(8).gap(5).rounded(8).flex_none()
       .bg(t.surface).border_1().border_color(t.border).hover((s) => s.bg(t.hover))
       .on_click(() => this.openFile(plan.file, plan.folder, `Piano · ${plan.title}`.slice(0, 40)))
-      .child(div().text_size(12.5).text_color(status === "fatto" ? t.dim : t.foreground).child(plan.title))
+      .child(div().w_full().min_w(0).text_size(12.5).text_color(status === "fatto" ? t.dim : t.foreground).child(plan.title))
       .child(h_flex().gap(5).flex_wrap().items_center()
         .when(Boolean(link || plan.task), (el) => el.child(h_flex().gap(4).items_center().px(6).py(1).rounded(8).bg(t.raised)
           .when(Boolean(link), (el) => el.child(div().size(6).rounded_full().bg(t[link.section.color] ?? t.dim)))
@@ -714,7 +716,7 @@ export default class AgentTasks extends View {
     const where = x.folder !== this.folder ? (x.folder === this.git?.main ? "repo principale" : `worktree ${baseName(x.folder)}`) : null;
     const meta = [who, x.kind === "chat" ? (x.agents ?? []).map((a) => AGENT_NAMES[a] ?? a).join(" + ") || null : x.source, ago(x.updated), x.branch && x.branch !== this.git?.branch ? x.branch : null, where]
       .filter(Boolean).join(" · ");
-    const dot = { claude: t.ansi3, gemini: t.ansi5 ?? t.accent, chat: t.accent }[x.kind] ?? t.dim;
+    const dot = { claude: t.ansi3, codex: t.ansi2, gemini: t.ansi5 ?? t.accent, chat: t.accent }[x.kind] ?? t.dim;
     return v_flex().id("h-" + key).px(10).py(7).gap(4).rounded(8).flex_none()
       .bg(open ? t.selected : t.surface).border_1().border_color(open ? t.accent : t.border)
       .hover((s) => s.bg(open ? t.selected : t.hover))
@@ -885,8 +887,7 @@ export default class AgentTasks extends View {
         .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate().child(baseName(this.board ?? folder) + (this.git?.worktree ? ` · ${this.git.branch}` : "")))
         .child(this.btn("new-chat", t, "+ Chat", () => this.openChat({}), { bg: t.solid, fg: t.solid_foreground })))
       .child(h_flex().gap(8).items_center().text_size(10.5)
-        .when(quotaBits(this.quota).length > 0, (el) => el.child(div().text_color(t.dim).child("Claude"))
-          .children(quotaBits(this.quota).map((b, i) => div().id("q" + i).text_color(b.hot ? t.blocked : t.dim).child(b.text))))
+        .when(quotaBits(this.quota).length > 0, (el) => el.children(quotaBits(this.quota).map((b, i) => div().id("q" + i).text_color(b.hot ? t.blocked : t.dim).child(b.text))))
         .child(div().flex_1())
         .when(folder !== home() && folder !== "/", (el) => el.child(div().id("open-setup").text_color(t.dim).hover((s) => s.text_color(t.foreground))
           .on_click(() => this.openSetup()).child("Skill e MCP ›"))));
@@ -908,26 +909,26 @@ export default class AgentTasks extends View {
     if (this.view === "plans") return root.child(header).child(this.plansBody(t));
 
     const { sections } = this.data ?? { sections: {} };
-    const body =v_flex().id("tasks-scroll").flex_1().min_h(0).px(12).py(10).gap(14).overflow_y_scrollbar();
+    const body = v_flex().id("tasks-scroll").flex_1().min_h(0).min_w(0).w_full().px(12).py(10).gap(14).overflow_y_scrollbar();
 
     if (this.chats.length) {
-      body.child(v_flex().gap(4)
-        .child(h_flex().id("chats-head").gap(6).items_center().on_click((_e, cx) => { this.showChats = !this.showChats; cx.notify(); })
+      body.child(v_flex().w_full().min_w(0).gap(4)
+        .child(h_flex().id("chats-head").w_full().min_w(0).gap(6).items_center().on_click((_e, cx) => { this.showChats = !this.showChats; cx.notify(); })
           .child(div().text_size(11.5).text_color(t.foreground).child("Chat recenti"))
           .child(div().text_size(11).text_color(t.dim).child(String(this.chats.length)))
           .child(div().flex_1()).child(div().text_size(11).text_color(t.dim).child(this.showChats ? "▾" : "▸")))
         .when(this.showChats, (el) => el.children(this.chats.map((c) =>
-          h_flex().id("chat-" + c.id).px(8).py(5).gap(6).rounded(6).items_center().hover((s) => s.bg(t.hover))
+          h_flex().id("chat-" + c.id).w_full().min_w(0).px(8).py(5).gap(6).rounded(6).items_center().hover((s) => s.bg(t.hover))
             .on_click(() => this.openChat({ chat: c }))
-            .child(div().flex_1().text_size(11.5).text_color(t.foreground).overflow_hidden().child(c.title))
-            .child(div().text_size(10.5).text_color(t.dim).child(ago(c.updated)))))));
+            .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.foreground).overflow_hidden().child(c.title))
+            .child(div().flex_none().text_size(10.5).text_color(t.dim).child(ago(c.updated)))))));
     }
 
     for (const s of SECTIONS) {
       const list = sections[s.name] ?? [];
       const isDone = s.name === "Fatto";
       const shownList = isDone && !this.showDone ? list.slice(-3).reverse() : isDone ? [...list].reverse() : list;
-      body.child(v_flex().gap(6)
+      body.child(v_flex().w_full().min_w(0).gap(6)
         .child(h_flex().gap(6).items_center()
           .child(div().size(8).rounded_full().bg(t[s.color] ?? t.dim))
           .child(div().text_size(12).text_color(t.foreground).child(s.name))

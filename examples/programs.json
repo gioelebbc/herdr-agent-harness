@@ -1,6 +1,7 @@
 {
   "programs": {
     "claude": { "name": "Claude Code", "run": ["claude"] },
+    "codex": { "name": "OpenAI Codex", "run": ["codex"], "match": ["codex"] },
     "gemini": { "name": "Gemini (Antigravity CLI)", "run": ["agy"], "match": ["agy"] }
   }
 }

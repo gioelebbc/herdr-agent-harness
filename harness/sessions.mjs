@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Cronologia sessioni di un progetto: Claude Code (~/.claude/projects), Gemini/agy
-// (~/.gemini/antigravity-cli/conversation_summaries.db) e chat di Herdr (data/agent-chat).
+// Cronologia sessioni di un progetto: Claude Code (~/.claude/projects), Codex
+// (~/.codex/sessions), Gemini/agy (~/.gemini/antigravity-cli/conversation_summaries.db)
+// e chat di Herdr (data/agent-chat).
 // Le sessioni nate da una chat di Herdr compaiono una volta sola, come chat.
 //
 // Uso: node sessions.mjs <appHome> <cartella> [<cartella> ...]
-// Stampa JSON: [{ kind: "chat"|"claude"|"gemini", id, folder, title, preview, updated, branch, source }]
+// Stampa JSON: [{ kind: "chat"|"claude"|"codex"|"gemini", id, folder, title, preview, updated, branch, source }]
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -113,6 +114,98 @@ if (fs.existsSync(db)) {
       out.push({ kind: "gemini", id: r.id, folder, title: clip(r.title || preview, 90), preview: "", updated: Date.parse(r.last_modified_time.replace(" ", "T").replace(/\.(\d{3})\d*/, ".$1")) || 0, steps: r.step_count, source: "terminale" });
     }
   } catch {}
+}
+
+// --- Codex ---
+function walkJsonl(dir, acc = []) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return acc; }
+  for (const ent of entries) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkJsonl(full, acc);
+    else if (ent.isFile() && ent.name.endsWith(".jsonl")) acc.push(full);
+  }
+  return acc;
+}
+const codexRoot = path.join(os.homedir(), ".codex");
+const codexSessionsDir = path.join(codexRoot, "sessions");
+if (fs.existsSync(codexSessionsDir)) {
+  const codexTitles = new Map();
+  try {
+    const idxPath = path.join(codexRoot, "session_index.jsonl");
+    if (fs.existsSync(idxPath)) {
+      for (const line of fs.readFileSync(idxPath, "utf8").split("\n")) {
+        if (!line.startsWith("{")) continue;
+        try {
+          const r = JSON.parse(line);
+          if (r.id && r.thread_name) codexTitles.set(r.id, r.thread_name);
+        } catch {}
+      }
+    }
+  } catch {}
+  const codexMsgText = (payload) => {
+    const content = payload?.content;
+    const text = typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content.filter((x) => x && (x.type === "input_text" || x.type === "text")).map((x) => x.text ?? "").join("\n")
+        : "";
+    if (!text.trim() || /^\s*<(?:environment_context|permissions|AGENTS|INSTRUCTIONS|user_instructions)/i.test(text)) return null;
+    return text;
+  };
+  for (const file of walkJsonl(codexSessionsDir)) {
+    let st;
+    try { st = fs.statSync(file); } catch { continue; }
+    if (!st.size) continue;
+    let head, tail;
+    try {
+      head = readSlice(file, 0, Math.min(st.size, 262144)).split("\n");
+      tail = st.size > 262144 ? readSlice(file, st.size - 262144, 262144).split("\n").slice(1) : head;
+    } catch { continue; }
+    let id = null, cwd = null, branch = null, originator = null, first = null, last = null;
+    for (const l of head) {
+      if (!l.startsWith("{")) continue;
+      let m; try { m = JSON.parse(l); } catch { continue; }
+      if (m.type === "session_meta" && m.payload) {
+        id ??= m.payload.id ?? null;
+        cwd ??= m.payload.cwd ?? null;
+        branch ??= m.payload.git?.branch ?? null;
+        originator ??= m.payload.originator ?? m.payload.source ?? null;
+      } else if (m.type === "turn_context" && m.payload) {
+        cwd ??= m.payload.cwd ?? null;
+      } else if (m.type === "event_msg" && m.payload?.type === "user_message" && !first) {
+        const msg = String(m.payload.message ?? "").trim();
+        if (msg) first = msg;
+      } else if (m.type === "response_item" && m.payload?.type === "message" && m.payload?.role === "user" && !first) {
+        const t = codexMsgText(m.payload);
+        if (t) first = t;
+      }
+      if (id && cwd && first) break;
+    }
+    if (!id) {
+      const mId = path.basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
+      id = mId ? mId[1] : path.basename(file, ".jsonl");
+    }
+    if (!id || chatSessions.has(id)) continue;
+    if (!cwd || (!wanted.has(cwd) && !wanted.has(real(cwd)))) continue;
+    for (const l of tail) {
+      if (!l.startsWith("{")) continue;
+      let m; try { m = JSON.parse(l); } catch { continue; }
+      if (m.type === "event_msg" && m.payload?.type === "user_message") {
+        const msg = String(m.payload.message ?? "").trim();
+        if (msg) last = msg;
+      } else if (m.type === "response_item" && m.payload?.type === "message" && m.payload?.role === "user") {
+        const t = codexMsgText(m.payload);
+        if (t) last = t;
+      } else if (m.type === "session_meta" && m.payload?.git?.branch) {
+        branch = m.payload.git.branch;
+      }
+    }
+    const title = codexTitles.get(id) ?? first ?? last;
+    if (!title) continue;
+    const source = /vscode|desktop|app/i.test(originator ?? "") ? "app Codex" : /exec/i.test(originator ?? "") ? "script" : "terminale";
+    out.push({ kind: "codex", id, folder: cwd, title: clip(title, 90), preview: clip(last && last !== first ? last : ""), updated: st.mtimeMs, branch, source });
+  }
 }
 
 out.sort((a, b) => b.updated - a.updated);

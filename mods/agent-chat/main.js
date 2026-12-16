@@ -1,20 +1,25 @@
 // Chat con l'agente del progetto, senza terminale.
-// Scegli Claude o Gemini e la modalità (Piano / Modifiche / Auto, ⇧Tab per cambiare).
+// Scegli Claude, Codex, Gemini o Auto, modalità di collaborazione e permessi (⇧Tab per cambiare).
 // Ogni turno gira con harness/runner.mjs in background; la chat legge gli eventi
 // da ~/.config/herdr-app/data/agent-chat/<id>/. Se cambi agente a metà chat, il
 // nuovo agente riceve il riassunto di quello che è successo dopo il suo ultimo turno.
-// Props: { folder, chat, agent?, mode?, draft?, resume?: { agent, session, title, from } }
+// Props: { folder, chat, agent?, mode?, collabMode?, role?, draft?, resume?: { agent, session, title, from } }
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, TextView, ScrollHandle } from "gpui-base";
-import { exec, appHome, home, readTextFile, writeTextFile, theme, props, notify, run, nextCommand, panes, focused, playSound, shared, setShared, pickFolder } from "herdr";
+import { v_flex, h_flex, TextareaState, Textarea, TextView, ScrollHandle, Popup } from "gpui-base";
+import { exec, appHome, home, readTextFile, writeTextFile, pickFiles, theme, props, notify, run, nextCommand, panes, focused, playSound, shared, setShared, pickFolder } from "herdr";
 import { mkdir } from "fs/promises";
 import {
   DEFAULT_COMPACT_AT,
+  DEFAULT_AGENT_NAMES,
+  DEFAULT_CHAT_CONFIG,
   compactThreshold,
   isAutoCompactEnabled,
   mergeChatConfig,
+  resolveChatSelection,
+  patchHarnessJson,
   patchAutoCompactJson,
+  formatQuotaStatus,
   activeSessions,
   latestContext,
   shouldAutoCompact,
@@ -25,13 +30,24 @@ import {
 
 const AGENTS = {
   claude: { name: "Claude", icon: () => image("icons/claude.svg").size(13) },
+  codex: { name: "Codex", icon: () => image("icons/codex.svg").size(13) },
   gemini: { name: "Gemini", icon: () => svg("icons/gemini.svg").size(13).text_color("#8e75b2") },
 };
+const COLLAB_MODES = [
+  { key: "single", name: "Singolo", short: "Singolo", hint: "Un agente (con auto-swap se attivo)" },
+  { key: "discuss", name: "Confronto", short: "Confronto", hint: "Più agenti ragionano insieme (2 round + sintesi)" },
+  { key: "review", name: "Builder + Reviewer", short: "Builder+Review", hint: "Uno implementa, un altro fa review del diff" },
+];
 const MODES = [
   { key: "plan", name: "Piano", hint: "legge ovunque e propone, non modifica", color: "ansi4" },
   { key: "edits", name: "Modifiche", hint: "legge e modifica file ovunque, niente comandi", color: "ansi3" },
   { key: "auto", name: "Auto", hint: "tutti i permessi: file, comandi, rete", color: "ansi1" },
 ];
+const formatClock = (ms) => {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+const autoIcon = (color) => div().text_size(12).text_color(color).child("✦");
 const tilde = (p) => (p && p.startsWith(home() + "/") ? "~" + p.slice(home().length) : p);
 const baseName = (p) => (p ?? "").replace(/\/+$/, "").split("/").pop();
 const today = () => new Date().toISOString().slice(0, 10);
@@ -66,8 +82,11 @@ async function openLink(url, baseDir, folder, cx) {
 // condivisi col team in .agents/config.json "repos" (meglio relativi, es. "../mio-backend").
 const REPOS_FILE = () => `${appHome()}/repos.json`;
 const PANES = "agent-chat.panes"; // pane id -> chat id, per ritrovare la propria pane
-// Sincronizzazione live del dial auto-compact tra più chat aperte.
+// Sincronizzazione live delle preferenze tra più chat aperte.
 const AUTO_COMPACT_SYNC = "agent-chat.autoCompact";
+const ORCH_PREFS_SYNC = "agent-chat.orchPrefs";
+// Stato UI per chat (agente, modalità, collaborazione, ruolo): sopravvive ai reload del mod.
+const UI_STATE = "agent-chat.uiState";
 // Menzioni @file. Il pannello Files chiede di citare un file scrivendo qui { path, at, done }.
 const MENTION_REQ = "agent-chat.mention";
 // Elenco dei file di una cartella: git (tracciati + nuovi, senza gli ignorati) o find senza le cartelle pesanti.
@@ -101,13 +120,26 @@ async function worktreeInfo(folder) {
   return main && main !== top ? { main, top, branch } : null;
 }
 
-function quotaLine(q) {
+function quotaLine(q, now = Date.now()) {
   const bits = [];
-  const c = q?.claude;
-  if (c?.five_hour) bits.push({ text: `Claude 5h ${Math.round(c.five_hour.utilization * 100)}%`, hot: c.five_hour.utilization >= 0.8 });
-  if (c?.seven_day) bits.push({ text: `7g ${Math.round(c.seven_day.utilization * 100)}%`, hot: c.seven_day.utilization >= 0.8 });
-  const g = q?.gemini;
-  if (g && g.date === today()) bits.push({ text: `Gemini oggi ${Math.round(g.tokens / 1000)}k tok`, hot: false });
+  if (!q) return bits;
+  for (const k of ["claude", "codex", "gemini"]) {
+    const entry = q[k];
+    if (!entry) continue;
+    const st = formatQuotaStatus(q, k, now);
+    if (st.blocked) {
+      bits.push({ text: `${DEFAULT_AGENT_NAMES[k]} ${st.text}`, hot: true });
+    } else if (k === "claude") {
+      if (typeof entry.five_hour?.utilization === "number") {
+        bits.push({ text: `Claude 5h ${Math.round(entry.five_hour.utilization * 100)}%`, hot: entry.five_hour.utilization >= 0.8 });
+      }
+      if (typeof entry.seven_day?.utilization === "number") {
+        bits.push({ text: `7g ${Math.round(entry.seven_day.utilization * 100)}%`, hot: entry.seven_day.utilization >= 0.8 });
+      }
+    } else if (st.text !== "libero") {
+      bits.push({ text: `${DEFAULT_AGENT_NAMES[k]} ${st.text}`, hot: st.hot });
+    }
+  }
   return bits;
 }
 const kTok = (n) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
@@ -118,15 +150,22 @@ export default class AgentChat extends View {
     this.folder = p.folder ?? home();
     this.chat = p.chat ?? (Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
     this.dir = `${appHome()}/data/agent-chat/${this.chat}`;
-    this.config = { agents: ["claude", "gemini"], defaultAgent: "claude", defaultMode: "plan", autoCompact: true, compactAt: { ...DEFAULT_COMPACT_AT } };
-    this.agent = p.agent ?? null;
-    this.mode = p.mode ?? null;
+    this.config = { ...DEFAULT_CHAT_CONFIG, compactAt: { ...DEFAULT_COMPACT_AT } };
+    const savedUi = this.readUiState();
+    this.agent = savedUi?.agent ?? p.agent ?? null;
+    this.mode = savedUi?.mode ?? p.mode ?? null;
+    this.collabMode = savedUi?.collabMode ?? p.collabMode ?? null;
+    this.collabAgents = null;
+    this.openMenu = null; // "agent" | "collab" | "mode" | "role" | null
+    this.role = savedUi && "role" in savedUi ? savedUi.role : p.role; // chiave della skill-ruolo (undefined = da ripristinare, null = nessuno)
+    this.roles = []; // [{ key, name, file }] da .agents/skills/*/SKILL.md con "ruolo:" nel frontmatter
     this.events = [];
     this.live = "";
     this.running = false;
     this.runningCompact = false;
+    this.runningCommand = "";
     this.hasHarness = true;
-    this.input = TextareaState.new({ placeholder: "Scrivi all'agente…  (Invio invia · ⇧Invio a capo · ⇧Tab cambia modalità · @ cita un file)", value: p.draft ?? "" });
+    this.input = TextareaState.new({ placeholder: "Scrivi all'agente…  (Invio invia · ⇧Invio a capo · ⇧Tab modalità · @ file · ! comando terminale)", value: p.draft ?? "" });
     this.input.set_auto_grow(2, 12);
     // Invio invia, ⇧Invio va a capo. La Textarea di Herdr fa il contrario (Invio = a capo, ⇧Invio e
     // ⌘Invio = "submit") e tiene per sé quei tasti: on_key_down della chat non li vede mai. Quindi:
@@ -134,7 +173,15 @@ export default class AgentChat extends View {
     // 2) riserva: se comunque Invio inserisce un a capo, change lo toglie e invia (plainEnter);
     // 3) "submit" con shift = a capo, senza = invia (⌘Invio).
     this.input.on("submit", (e, cx) => { if (e.shift) this.newline(); else this.enterKey(cx); cx.notify(); });
-    this.input.on("change", (_e, cx) => { if (!this.plainEnter(cx)) this.updateMention(cx); });
+    this.input.on("paste_other", (_e, cx) => this.pasteImage(cx));
+    this.attachments = []; // immagini da mandare col prossimo messaggio (percorsi assoluti in <chat>/allegati)
+    this.lastShellDraft = (p.draft ?? "").trimStart().startsWith("!");
+    this.input.on("change", (_e, cx) => {
+      if (this.plainEnter(cx)) return;
+      this.updateMention(cx);
+      const isSh = this.input.value().trimStart().startsWith("!");
+      if (isSh !== this.lastShellDraft) { this.lastShellDraft = isSh; cx.notify(); }
+    });
     this.lastValue = this.input.value();
     const KEYS = Symbol.for("agent-chat.keys.v1");
     if (!globalThis[KEYS]) {
@@ -153,10 +200,13 @@ export default class AgentChat extends View {
     this.mention = null; // { start, query, sel, items } mentre si scrive @…
     this.openedAt = Date.now();
     this.lastAutoCompactSync = this.openedAt;
+    this.lastOrchSync = this.openedAt;
     this.input.focus();
     cx.timer.after(300, () => this.input.focus());
     this.scroll = ScrollHandle.new();
     this.lastCount = -1;
+    this.scrollPending = 0;
+    this.wasViewing = false;
     this.wt = null;
     this.repos = []; // [{ path, shared, ok }]
     this.sentRepos = null; // repo già comunicati all'agente in questa vista
@@ -182,9 +232,21 @@ export default class AgentChat extends View {
       this.hasHarness = (await readTextFile(`${this.folder}/.agents/TASKS.md`)) !== null
         || (this.wt && (await readTextFile(`${this.wt.main}/.agents/TASKS.md`)) !== null);
       const allowed = this.allowed();
-      if (!this.agent || !allowed.includes(this.agent)) this.agent = allowed.includes(this.config.defaultAgent) ? this.config.defaultAgent : allowed[0];
-      if (!this.mode) this.mode = this.config.defaultMode ?? "plan";
+      this.collabAgents = [...allowed];
+      await this.loadRoles();
       await this.refresh();
+      const resolved = resolveChatSelection({
+        props: p,
+        savedUi: this.readUiState(),
+        events: this.events,
+        config: this.config,
+        allowed,
+      });
+      this.agent = resolved.agent;
+      this.mode = resolved.mode;
+      this.collabMode = resolved.collabMode;
+      this.role = resolved.role && this.roles.some((r) => r.key === resolved.role) ? resolved.role : null;
+      if (this.events.length > 0 || this.readUiState()) this.saveUiState();
       // Ripresa di una sessione nata altrove (terminale, app Claude): la chat parte dalla sua sessione.
       if (p.resume?.session && AGENTS[p.resume.agent] && !this.events.some((e) => e.t === "session" && e.id === p.resume.session)) {
         await mkdir(this.dir, { recursive: true });
@@ -202,6 +264,7 @@ export default class AgentChat extends View {
       }
       // La bozza iniziale serve solo a una chat nuova: dopo un riavvio non deve ricomparire.
       if (p.draft && this.events.some((e) => e.t === "user") && this.input.value() === p.draft) this.input.set_value("");
+      this.pinToBottom(cx);
       cx.notify();
     });
     // Comandi da palette/tastiera: herdr-app do agent-chat.send | agent-chat.mode | agent-chat.stop
@@ -219,12 +282,51 @@ export default class AgentChat extends View {
       }
     });
     this.claimPane();
+    this.wasViewing = this.viewing();
     cx.timer.every(1500, () => this.claimPane());
-    cx.timer.every(250, (cx) => { if (this.dict && !this.dictPolling) this.pollDictation(cx); this.takeMentionRequest(cx); this.syncAutoCompact(cx); });
+    cx.timer.every(250, (cx) => {
+      if (!this.myPane) this.claimPane();
+      const v = this.viewing();
+      if (v && !this.wasViewing) {
+        this.wasViewing = true;
+        this.pinToBottom(cx);
+      } else if (!v) {
+        this.wasViewing = false;
+      }
+      if (this.dict && !this.dictPolling) this.pollDictation(cx);
+      this.takeMentionRequest(cx);
+      this.syncAutoCompact(cx);
+      this.syncOrchPrefs(cx);
+    });
     cx.timer.every(450, (cx) => {
       if (!this.running || this.refreshing) return;
       cx.spawn(async (cx) => { await this.refresh(cx); cx.notify(); });
     });
+  }
+
+  readUiState() {
+    const map = shared(UI_STATE);
+    return map && typeof map === "object" ? (map[this.chat] ?? null) : null;
+  }
+
+  saveUiState() {
+    const prev = shared(UI_STATE);
+    const map = prev && typeof prev === "object" ? { ...prev } : {};
+    const entry = {
+      agent: this.agent ?? null,
+      mode: this.mode ?? null,
+      collabMode: this.collabMode ?? null,
+      at: Date.now(),
+    };
+    if (this.role !== undefined) entry.role = this.role;
+    map[this.chat] = entry;
+    const entries = Object.entries(map);
+    if (entries.length > 60) {
+      entries.sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0));
+      setShared(UI_STATE, Object.fromEntries(entries.slice(0, 60)));
+    } else {
+      setShared(UI_STATE, map);
+    }
   }
 
   // Ritrova la pane di questa chat (le pane dei mod non espongono le props).
@@ -248,11 +350,35 @@ export default class AgentChat extends View {
     return Boolean(this.myPane && f && f.pane === this.myPane);
   }
 
+  // Porta la chat fino alla sentinella in fondo su più frame: i blocchi Markdown misurano
+  // la loro altezza dopo il primo layout, così tornando da un'altra tab si apre sempre in fondo.
+  pinToBottom(cx) {
+    this.scrollPending = Math.max(this.scrollPending ?? 0, 2);
+    if (cx) {
+      cx.notify();
+      cx.timer.after(80, (cx) => { this.scrollPending = Math.max(this.scrollPending ?? 0, 1); cx.notify(); });
+      cx.timer.after(220, (cx) => { this.scrollPending = Math.max(this.scrollPending ?? 0, 1); cx.notify(); });
+    }
+  }
+
   // Fine turno: avviso + suono (solo se non stai già guardando), e auto-compact se superata la soglia.
   finished(cx) {
     const last = [...this.events].reverse();
     const done = last.find((e) => e.t === "done");
     if (!done) return;
+    if (done.agent === "shell") {
+      if (!this.viewing()) {
+        const sh = last.find((e) => e.t === "shell");
+        notify({
+          title: done.stopped ? `Terminale interrotto · ${baseName(this.wt ? this.wt.main : this.folder)}` : !done.ok ? `Terminale: uscita ${sh?.code ?? 1} · ${baseName(this.wt ? this.wt.main : this.folder)}` : `Terminale: fatto · ${baseName(this.wt ? this.wt.main : this.folder)}`,
+          body: sh?.command ? `$ ${sh.command}`.slice(0, 140) : "",
+          level: !done.ok ? "error" : "success",
+          timeout: 8000,
+          action: this.myPane ? { name: "pane.focus", args: { pane: this.myPane } } : undefined,
+        });
+      }
+      return;
+    }
     const who = AGENTS[done.agent]?.name ?? done.agent;
     if (done.compact) {
       if (!done.ok && !done.stopped) {
@@ -303,8 +429,16 @@ export default class AgentChat extends View {
       if (lastStart > lastDone && pid === null) this.running = false;
       const wasRunning = this.wasRunning;
       this.wasRunning = this.running;
-      this.runningAgent = this.running ? events[lastStart].agent : null;
+      let activeAgent = this.running ? events[lastStart].agent : null;
+      if (this.running) {
+        for (let k = events.length - 1; k > lastStart; k--) {
+          if (events[k].t === "handoff" && events[k].to) { activeAgent = events[k].to; break; }
+          if (events[k].agent && AGENTS[events[k].agent]) { activeAgent = events[k].agent; break; }
+        }
+      }
+      this.runningAgent = activeAgent;
       this.runningCompact = this.running ? Boolean(events[lastStart].compact) : false;
+      this.runningCommand = this.running && events[lastStart]?.mode === "shell" ? (events[lastStart].command ?? "") : "";
       this.runningSince = this.running ? events[lastStart].at : this.runningSince;
       try { this.quota = JSON.parse((await readTextFile(`${appHome()}/data/agent-chat/quota.json`)) ?? "null"); } catch {}
       if (wasRunning && !this.running) this.finished(cx);
@@ -317,16 +451,33 @@ export default class AgentChat extends View {
     return activeSessions(this.events);
   }
 
+  compactTarget(preferred = null) {
+    if (preferred && AGENTS[preferred]) return preferred;
+    if (this.agent && AGENTS[this.agent]) return this.agent;
+    for (let i = this.events.length - 1; i >= 0; i--) {
+      const a = this.events[i].agent;
+      if (a && AGENTS[a]) return a;
+    }
+    return this.allowed()[0];
+  }
+
+  activeCollabAgents() {
+    const allowed = this.allowed();
+    const picked = (this.collabAgents ?? allowed).filter((a) => allowed.includes(a));
+    return picked.length >= 2 ? picked : allowed;
+  }
+
   // Quello che l'agente non ha visto: riassunto di compattazione e messaggi dopo il suo ultimo turno.
   contextFor(agent) {
-    return buildContextFor(this.events, agent, { claude: "Claude", gemini: "Gemini" });
+    return buildContextFor(this.events, agent, DEFAULT_AGENT_NAMES);
   }
 
   // Compatta il contesto dell'agente corrente (manuale o automatico): chiede un handoff
   // strutturato in modalità Piano, azzera la sessione e riparte pulito dal turno successivo.
   compact(cx, { auto = false, agent = null } = {}) {
     if (this.running) return;
-    const target = agent ?? this.agent;
+    this.openMenu = null;
+    const target = this.compactTarget(agent);
     if (!canCompact(this.events, target)) {
       if (!auto) notify({ title: "Niente da compattare", body: "La sessione è già vuota o appena compattata.", level: "info", timeout: 3500 });
       return;
@@ -342,7 +493,7 @@ export default class AgentChat extends View {
         await mkdir(this.dir, { recursive: true });
         const session = this.sessions()[target];
         const prevContext = latestContext(this.events, target);
-        const prompt = buildCompactPrompt(this.events, target, Boolean(session), { claude: "Claude", gemini: "Gemini" });
+        const prompt = buildCompactPrompt(this.events, target, Boolean(session), DEFAULT_AGENT_NAMES);
         const promptPath = `${this.dir}/prompt.txt`;
         await writeTextFile(promptPath, prompt, await readTextFile(promptPath));
         const runner = `${appHome()}/harness/runner.mjs`;
@@ -371,21 +522,71 @@ export default class AgentChat extends View {
     });
   }
 
-  async send(cx) {
-    const text = this.input.value().trim();
-    if (!text || this.running) return;
-    const agent = this.agent, mode = this.mode;
+  async runShell(command, cx) {
+    if (!command || this.running) return;
+    this.openMenu = null;
     this.input.set_value("");
+    this.lastShellDraft = false;
     this.running = true;
-    this.runningAgent = agent;
+    this.runningAgent = "shell";
+    this.runningCommand = command;
     this.runningSince = Date.now();
     this.wasRunning = true;
-    cx.notify();
+    this.pinToBottom(cx);
     cx.spawn(async (cx) => {
       try {
         await mkdir(this.dir, { recursive: true });
-        const context = this.contextFor(agent);
-        const session = this.sessions()[agent];
+        const cmdPath = `${this.dir}/cmd.txt`;
+        await writeTextFile(cmdPath, command, await readTextFile(cmdPath));
+        await this.writeMeta(`$ ${command}`);
+        const script = `${appHome()}/harness/shell-run.mjs`;
+        const argv = [script, "--cwd", this.folder, "--dir", this.dir, "--cmd-file", cmdPath];
+        const r = await exec("/bin/zsh", ["-lc", `nohup node ${argv.map(shellQuote).join(" ")} >${shellQuote(this.dir + "/runner.log")} 2>&1 &`], { cwd: this.folder });
+        if (r.code !== 0) throw new Error(r.stderr || "avvio comando non riuscito");
+      } catch (e) {
+        this.running = false;
+        this.runningAgent = null;
+        this.runningCommand = "";
+        notify({ title: "Comando non partito", body: String(e?.message ?? e), level: "error" });
+      }
+      await new Promise((r) => cx.timer.after(200, r));
+      await this.refresh(cx);
+      this.pinToBottom(cx);
+      cx.notify();
+    });
+  }
+
+  async send(cx) {
+    const images = this.attachments.slice();
+    const text = this.input.value().trim() || (images.length ? "Guarda l'immagine allegata." : "");
+    if (!text || this.running) return;
+    if (!images.length && text.startsWith("!")) {
+      const cmd = text.slice(1).trim();
+      if (!cmd) return;
+      return this.runShell(cmd, cx);
+    }
+    this.openMenu = null;
+    this.attachments = [];
+    const allowed = this.allowed();
+    const agent = this.agent;
+    const mode = this.mode;
+    const collabMode = allowed.length >= 2 && this.collabMode ? this.collabMode : "single";
+    const collabAgents = collabMode !== "single" ? this.activeCollabAgents() : [];
+    const role = this.roles.find((r) => r.key === this.role) ?? null;
+    this.saveUiState();
+    this.input.set_value("");
+    this.lastShellDraft = false;
+    this.running = true;
+    this.runningAgent = agent;
+    this.runningCommand = "";
+    this.runningSince = Date.now();
+    this.wasRunning = true;
+    this.pinToBottom(cx);
+    cx.spawn(async (cx) => {
+      try {
+        await mkdir(this.dir, { recursive: true });
+        const context = this.contextFor(collabMode === "single" ? agent : "auto");
+        const session = collabMode === "single" && agent !== "auto" ? this.sessions()[agent] : null;
         await this.loadRepos();
         const repoDirs = this.repos.filter((r) => r.ok).map((r) => r.path);
         const repoKey = repoDirs.join("\n");
@@ -396,22 +597,52 @@ export default class AgentChat extends View {
           ? `Nota: lavori nel worktree ${this.wt.top} (branch ${this.wt.branch}). La task list condivisa è ${this.wt.main}/.agents/TASKS.md: aggiorna lo stato del task lì, non nel worktree. Le regole comuni sono in ${this.wt.main}/AGENTS.md (leggile se nel worktree mancano). Piani in .agents/plans/ e voci di CHANGELOG.md invece vanno nel worktree: fanno parte del branch.\n\n`
           : "";
         const cited = await this.mentionedPaths(text);
-        const request = cited.length ? `${text}\n\n(File e cartelle citati con @, percorsi completi: ${cited.join(", ")})` : text;
-        const prompt = repoNote + wtNote + (context
+        let request = cited.length ? `${text}\n\n(File e cartelle citati con @, percorsi completi: ${cited.join(", ")})` : text;
+        if (images.length) request += `\n\n(Immagini allegate dall'utente: aprile con lo strumento di lettura dei file prima di rispondere: ${images.join(", ")})`;
+        const roleNote = role
+          ? `Ruolo per questa richiesta: «${role.name}». Prima di rispondere leggi e segui ${role.file} (vale insieme ad AGENTS.md e CLAUDE.md, che restano prioritari).\n\n`
+          : "";
+        const prompt = roleNote + repoNote + wtNote + (context
           ? `Contesto: ecco il riassunto o i messaggi precedenti di questa chat che non sono nella sessione corrente:\n\n${context}\n\n---\n\nNuova richiesta dell'utente:\n${request}`
           : request);
         const eventsPath = `${this.dir}/events.jsonl`;
         const cur = await readTextFile(eventsPath);
-        await writeTextFile(eventsPath, (cur ?? "") + JSON.stringify({ t: "user", text, agent, mode, at: Date.now() }) + "\n", cur);
+        await writeTextFile(eventsPath, (cur ?? "") + JSON.stringify({
+          t: "user",
+          text,
+          agent,
+          mode,
+          ...(collabMode !== "single" ? { collab: collabMode, collabAgents } : {}),
+          role: role?.key ?? null,
+          ...(images.length ? { images } : {}),
+          at: Date.now(),
+        }) + "\n", cur);
         const promptPath = `${this.dir}/prompt.txt`;
         await writeTextFile(promptPath, prompt, await readTextFile(promptPath));
         await this.writeMeta(text);
         const runner = `${appHome()}/harness/runner.mjs`;
-        const argv = [runner, "--agent", agent, "--mode", mode, "--cwd", this.folder, "--dir", this.dir, "--prompt-file", promptPath];
+        const fallbackOrder = Array.isArray(this.config.fallbackOrder) && this.config.fallbackOrder.length
+          ? this.config.fallbackOrder
+          : DEFAULT_CHAT_CONFIG.fallbackOrder;
+        const argv = [
+          runner,
+          "--agent", agent,
+          "--mode", mode,
+          "--collab", collabMode,
+          "--allowed", allowed.join(","),
+          "--fallback-order", fallbackOrder.join(","),
+          "--auto-swap", this.config.autoSwap ? "1" : "0",
+          "--wait-reset", this.config.waitReset ? "1" : "0",
+          "--cwd", this.folder,
+          "--dir", this.dir,
+          "--prompt-file", promptPath,
+        ];
+        if (collabMode !== "single" && collabAgents.length) argv.push("--collab-agents", collabAgents.join(","));
         if (session) argv.push("--session", session);
         // Il runner accetta un solo --add-dir con le cartelle separate da a capo.
-        const addDirs = [...(this.wt ? [this.wt.main] : []), ...repoDirs];
+        const addDirs = [...(this.wt ? [this.wt.main] : []), ...repoDirs, ...(images.length ? [`${this.dir}/allegati`] : [])];
         if (addDirs.length) argv.push("--add-dir", addDirs.join("\n"));
+        if (images.length) argv.push("--images", images.join("\n"));
         const r = await exec("/bin/zsh", ["-lc", `nohup node ${argv.map(shellQuote).join(" ")} >${shellQuote(this.dir + "/runner.log")} 2>&1 &`], { cwd: this.folder });
         if (r.code !== 0) throw new Error(r.stderr || "avvio non riuscito");
         this.sentRepos = repoKey;
@@ -475,6 +706,7 @@ export default class AgentChat extends View {
   cycleMode() {
     const i = MODES.findIndex((m) => m.key === this.mode);
     this.mode = MODES[(i + 1) % MODES.length].key;
+    this.saveUiState();
   }
 
   pill(id, t, label, active, color, onClick, enabled = true, icon = null) {
@@ -487,13 +719,15 @@ export default class AgentChat extends View {
   }
 
   message(e, i, t) {
-    const who = AGENTS[e.agent]?.name ?? e.agent;
+    const who = e.agent === "auto" ? "Auto" : (AGENTS[e.agent]?.name ?? e.agent);
     if (e.t === "user") {
       const mode = MODES.find((m) => m.key === e.mode);
+      const collab = e.collab && e.collab !== "single" ? (COLLAB_MODES.find((c) => c.key === e.collab)?.short ?? e.collab) : null;
       return v_flex().id("m" + i).items_end().gap(3).pl(60).child(
         v_flex().px(12).py(8).rounded(10).bg(t.selected).text_color(t.foreground).text_size(13)
+          .when((e.images ?? []).length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().pb(4).children(e.images.map((p, k) => this.thumb("ui" + i + "-" + k, p, t, 120)))))
           .child(this.md("u" + i, e.text)))
-        .child(div().text_size(10.5).text_color(t.dim).child(`a ${who} · ${mode?.name ?? e.mode}`));
+        .child(div().text_size(10.5).text_color(t.dim).child(`a ${who}${collab ? " · " + collab : ""} · ${mode?.name ?? e.mode}${e.role ? " · " + (this.roles.find((r) => r.key === e.role)?.name ?? e.role) : ""}`));
     }
     if (e.t === "text") {
       return v_flex().id("m" + i).gap(4).pr(30)
@@ -522,7 +756,7 @@ export default class AgentChat extends View {
           .child(AGENTS[e.agent]?.icon() ?? div()).child(`Piano proposto da ${who}`).child(div().flex_1())
           .child(this.smallButton("pc" + i, t, "Copia per Teams", (cx) => this.copyRich(e.text, cx)))
           .child(this.smallButton("pp" + i, t, "Salva in .agents/plans", (cx) => this.savePlan(e.text, cx)))
-          .child(this.smallButton("pa" + i, t, "Approva ed esegui (Auto)", (cx) => { this.mode = "auto"; this.input.set_value("Il piano va bene: procedi con l'implementazione e aggiorna TASKS.md e CHANGELOG.md."); this.send(cx); })))
+          .child(this.smallButton("pa" + i, t, "Approva ed esegui (Auto)", (cx) => { this.mode = "auto"; this.saveUiState(); this.input.set_value("Il piano va bene: procedi con l'implementazione e aggiorna TASKS.md e CHANGELOG.md."); this.send(cx); })))
         .child(div().text_size(12.5).text_color(t.foreground).child(this.md("p" + i, e.text)));
     }
     if (e.t === "tool") {
@@ -550,8 +784,76 @@ export default class AgentChat extends View {
           .child(`${open ? "▾" : "▸"} Contesto di ${who} compattato (${kind}${from}) · nuova sessione`))
         .when(open, (el) => el.child(div().text_size(12).text_color(t.foreground).child(this.md("cm" + i, e.summary ?? ""))));
     }
+    if (e.t === "handoff") {
+      const fromName = AGENTS[e.from]?.name ?? e.from ?? "Agente";
+      const toName = AGENTS[e.to]?.name ?? e.to;
+      const waitUntil = typeof e.blockedUntil === "number" && e.blockedUntil > 0 ? formatClock(e.blockedUntil) : null;
+      if (!e.to) {
+        return h_flex().id("m" + i).gap(8).px(10).py(6).items_center().rounded(8).bg(t.surface).border_1().border_color(t.ansi3 ?? t.border)
+          .text_size(11.5).text_color(t.foreground)
+          .child(div().flex_none().text_color(t.ansi3 ?? t.accent).child("⏳"))
+          .child(div().flex_1().child(
+            `Tutti gli agenti al limite${waitUntil ? ` · attendo reset fino alle ${waitUntil}` : ""}${e.reason ? ` (${e.reason})` : ""}`,
+          ));
+      }
+      return h_flex().id("m" + i).gap(6).px(10).py(6).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .text_size(11.5).text_color(t.foreground)
+        .child(AGENTS[e.from]?.icon() ?? div())
+        .child(div().flex_none().child(fromName))
+        .child(div().flex_none().text_color(t.accent).child("→"))
+        .child(AGENTS[e.to]?.icon() ?? div())
+        .child(div().flex_none().child(toName))
+        .when(Boolean(e.reason || waitUntil), (el) => el.child(
+          div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(
+            [e.reason, waitUntil ? `cooldown fino alle ${waitUntil}` : null].filter(Boolean).join(" · "),
+          ),
+        ));
+    }
+    if (e.t === "collab") {
+      const fallbackLabel = [
+        e.mode === "discuss" ? "Confronto" : e.mode === "review" ? "Builder + Reviewer" : e.mode,
+        e.phase,
+        e.round ? `Round ${e.round}` : null,
+      ].filter(Boolean).join(" · ") || "Collaborazione";
+      const label = e.label || fallbackLabel;
+      const participants = Array.isArray(e.agents) && e.agents.length
+        ? e.agents.map((a) => AGENTS[a]?.name ?? a).join(" · ")
+        : null;
+      return h_flex().id("m" + i).gap(8).py(2).items_center().text_size(10.5).text_color(t.dim)
+        .child(div().h(1).flex_1().bg(t.border))
+        .child(h_flex().gap(6).px(8).py(2).items_center().rounded(10).bg(t.surface).border_1().border_color(t.border)
+          .child(div().text_color(t.foreground).child(label))
+          .when(Boolean(participants), (el) => el.child(div().text_color(t.dim).child(`· ${participants}`))))
+        .child(div().h(1).flex_1().bg(t.border));
+    }
+    if (e.t === "shell") {
+      const out = String(e.output ?? "");
+      const lines = out ? out.split("\n") : [];
+      const longOut = lines.length > 16;
+      const defaultOpen = !longOut || e.code !== 0 || Boolean(e.stopped);
+      const toggled = this.expanded?.has(i);
+      const open = defaultOpen ? !toggled : Boolean(toggled);
+      const ok = !e.stopped && (e.code ?? 0) === 0;
+      const badge = e.stopped ? `interrotto · ${e.secs ?? 0}s` : ok ? `✓ ok · ${e.secs ?? 0}s` : `✗ uscita ${e.code} · ${e.secs ?? 0}s`;
+      const shownOut = open ? out : [...lines.slice(0, 8), `… (${lines.length - 8} altre righe, clicca Espandi)`].join("\n");
+      const safeFence = shownOut.includes("```") ? "~~~~" : "```";
+      return v_flex().id("m" + i).gap(6).p(10).rounded(8).bg(t.surface).border_1().border_color(ok ? t.border : t.blocked)
+        .child(h_flex().gap(8).items_center().text_size(11.5)
+          .child(div().flex_none().text_color(t.ansi6 ?? t.accent).child("❯_"))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(e.command ?? ""))
+          .child(div().flex_none().text_size(10.5).text_color(ok ? (t.ansi2 ?? t.dim) : t.blocked).child(badge))
+          .when(longOut, (el) => el.child(this.smallButton("sh-exp-" + i, t, open ? "Riduci" : `Espandi (${lines.length} righe)`, (cx) => {
+            this.expanded ??= new Set();
+            toggled ? this.expanded.delete(i) : this.expanded.add(i);
+            cx.notify();
+          })))
+          .when(Boolean(out), (el) => el.child(this.smallButton("sh-cp-" + i, t, "Copia", (cx) => this.copyPlain(out, cx)))))
+        .child(out
+          ? div().text_size(12).text_color(t.foreground).child(this.md("sh-" + i, `${safeFence}text\n${shownOut}\n${safeFence}`))
+          : div().text_size(11.5).text_color(t.dim).child("(nessun output)"));
+    }
     if (e.t === "done") {
-      if (e.compact && e.ok) return null;
+      if ((e.compact && e.ok) || e.agent === "shell") return null;
       const bits = [e.ok ? "fatto" : e.stopped ? "interrotto" : "finito con errori", `${e.secs ?? 0}s`];
       if (e.tokens) bits.push(`${Math.round(e.tokens / 100) / 10}k token`);
       return h_flex().id("m" + i).gap(8).items_center().text_size(10.5).text_color(t.dim)
@@ -562,6 +864,69 @@ export default class AgentChat extends View {
 
   // Cartella del progetto principale (anche da un worktree): è la chiave dei repo collegati.
   projectRoot() { return this.wt ? this.wt.main : this.folder; }
+
+  // ---- Immagini: ⌘V di uno screenshot, trascinamento dal Finder o "+ Immagine" ----
+  // Copiate in <chat>/allegati (dentro la cartella di Herdr, così image() le mostra) e passate
+  // all'agente come percorsi da leggere; la cartella va in --add-dir per i permessi.
+  thumb(id, abs, t, size) {
+    const rel = abs.startsWith(appHome() + "/") ? abs.slice(appHome().length + 1) : abs;
+    return div().id(id).rounded(6).overflow_hidden().border_1().border_color(t.border).bg(t.raised).cursor_pointer()
+      .on_click(() => exec("/usr/bin/open", [abs]))
+      .child(image(rel).size(size));
+  }
+  addFiles(paths, cx) {
+    if (!paths?.length || this.running) return;
+    const isImg = (p) => /\.(png|jpe?g|gif|webp|heic|heif|tiff?|bmp)$/i.test(p);
+    const others = paths.filter((p) => !isImg(p));
+    if (others.length) { const cur = this.input.value(); this.input.set_value((cur ? cur.replace(/\s*$/, " ") : "") + others.join(" ") + " "); }
+    const imgs = paths.filter(isImg);
+    if (!imgs.length) { cx.notify(); return; }
+    cx.spawn(async (cx) => {
+      // png/jpg/gif/webp copiate così come sono; heic, tiff e bmp convertite in png (gli agenti non le leggono).
+      const script = 'd="$1"; shift; mkdir -p "$d"; n=0; for s in "$@"; do n=$((n+1)); b=$(date +%s)-$$-$n; e=$(printf "%s" "${s##*.}" | tr A-Z a-z); case "$e" in png|jpg|jpeg|gif|webp) cp "$s" "$d/$b.$e" && echo "$d/$b.$e";; *) /usr/bin/sips -s format png "$s" --out "$d/$b.png" >/dev/null 2>&1 && echo "$d/$b.png";; esac; done; true';
+      const r = await exec("/bin/sh", ["-c", script, "allega", `${this.dir}/allegati`, ...imgs]).catch((e) => ({ stdout: "", stderr: String(e) }));
+      const got = (r.stdout ?? "").split("\n").filter(Boolean);
+      if (got.length < imgs.length) notify({ title: "Immagine non allegata", body: `${imgs.length - got.length} file non letti come immagine.`, level: "warning", timeout: 4000 });
+      this.attachments = [...this.attachments, ...got];
+      cx.notify();
+    });
+  }
+  pasteImage(cx) {
+    if (this.running) return;
+    cx.spawn(async (cx) => {
+      const out = `${this.dir}/allegati/${Date.now()}-incollata.png`;
+      // Appunti → PNG (anche se l'app ha copiato TIFF, es. Anteprima). Se gli appunti hanno file copiati dal Finder, li allega.
+      const jxa = `ObjC.import("AppKit");
+function run(argv) {
+  const pb = $.NSPasteboard.generalPasteboard;
+  const urls = pb.readObjectsForClassesOptions($([$.NSURL]), $({ NSPasteboardURLReadingFileURLsOnlyKey: true }));
+  if (urls && urls.count > 0) { const a = []; for (let i = 0; i < urls.count; i++) a.push(urls.objectAtIndex(i).path.js); return "files\\n" + a.join("\\n"); }
+  let d = pb.dataForType($.NSPasteboardTypePNG);
+  if (!d || d.isNil()) { const t = pb.dataForType($.NSPasteboardTypeTIFF); if (t && !t.isNil()) d = $.NSBitmapImageRep.imageRepWithData(t).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({})); }
+  if (!d || d.isNil()) return "none";
+  $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(argv[0]).stringByDeletingLastPathComponent, true, $(), $());
+  return d.writeToFileAtomically($(argv[0]), true) ? "ok" : "fail";
+}`;
+      const r = await exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa, out]).catch(() => null);
+      const res = (r?.stdout ?? "").trim();
+      if (res === "ok") this.attachments = [...this.attachments, out];
+      else if (res.startsWith("files\n")) return this.addFiles(res.split("\n").slice(1).filter(Boolean), cx);
+      cx.notify();
+    });
+  }
+  pickImages(cx) {
+    cx.spawn(async (cx) => {
+      const paths = await pickFiles({ prompt: "Allega", multiple: true }).catch(() => null);
+      if (paths?.length) this.addFiles(paths, cx);
+    });
+  }
+
+  // Ruoli: skill del progetto con "ruolo: <Nome>" nel frontmatter (condivise da Claude e Gemini).
+  async loadRoles() {
+    const script = 'for f in "$1"/.agents/skills/*/SKILL.md; do [ -f "$f" ] || continue; r=$(awk \'NR==1&&/^---/{f=1;next} f&&/^---/{exit} f&&/^ruolo:/{sub(/^ruolo:[ \\t]*/,"");print;exit}\' "$f"); [ -n "$r" ] && printf "%s\\t%s\\t%s\\n" "$(basename "$(dirname "$f")")" "$r" "$f"; done; true';
+    const r = await exec("/bin/sh", ["-c", script, "ruoli", this.projectRoot()]).catch(() => null);
+    this.roles = (r?.stdout ?? "").split("\n").filter(Boolean).map((l) => { const [key, name, file] = l.split("\t"); return { key, name, file }; });
+  }
 
   async readReposFile() {
     const text = await readTextFile(REPOS_FILE()).catch(() => null);
@@ -601,7 +966,7 @@ export default class AgentChat extends View {
         data[key] = [...(data[key] ?? []), tilde(folder)];
         await writeTextFile(REPOS_FILE(), JSON.stringify(data, null, 2) + "\n", text);
         await this.loadRepos();
-        notify({ title: `Collegato ${baseName(folder)}`, body: "Claude e Gemini lo vedono dal prossimo messaggio.", level: "success", timeout: 3000 });
+        notify({ title: `Collegato ${baseName(folder)}`, body: "Gli agenti lo vedono dal prossimo messaggio.", level: "success", timeout: 3000 });
       } catch (e) {
         notify({ title: "Non riesco a salvare repos.json", body: String(e?.message ?? e), level: "error" });
       }
@@ -634,6 +999,20 @@ export default class AgentChat extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => { cx.stop_propagation(); this.removeRepo(r.path, cx); })
         .child("×")));
+  }
+
+  copyPlain(text, cx) {
+    cx.spawn(async () => {
+      try {
+        const file = `${this.dir}/copia.txt`;
+        await writeTextFile(file, text, await readTextFile(file));
+        const r = await exec("/bin/sh", ["-c", `pbcopy < ${shellQuote(file)}`]);
+        if (r.code !== 0) throw new Error((r.stderr || "pbcopy non riuscito").trim());
+        notify({ title: "Output copiato", body: "Pronto da incollare con ⌘V", level: "success", timeout: 2200 });
+      } catch (e) {
+        notify({ title: "Non riesco a copiare", body: String(e?.message ?? e), level: "error" });
+      }
+    });
   }
 
   // Copia il Markdown come testo formattato (HTML) + testo semplice: incollato in Teams/Outlook tiene la formattazione.
@@ -708,8 +1087,14 @@ export default class AgentChat extends View {
     this.input.replace("\n");
   }
 
-  // Frecce, Tab, Esc: servono all'elenco @ se è aperto, altrimenti tornano alla Textarea.
+  // Frecce, Tab, Esc: chiude prima eventuali menu aperti, poi l'elenco @, altrimenti torna alla Textarea.
   mentionAction(key, cx) {
+    if (key === "escape" && this.openMenu) {
+      this.openMenu = null;
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
     if (!this.mention || (!this.mention.items.length && key !== "escape")) { cx.propagate(); return; }
     this.mentionKey({ key, modifiers: {} }, cx);
   }
@@ -817,6 +1202,269 @@ export default class AgentChat extends View {
       .child(label);
   }
 
+  // ---- Menu dropdown della composer bar (Agente · Collaborazione · Permessi · Ruolo) ----
+  toggleMenu(key, cx) {
+    const next = this.openMenu === key ? null : key;
+    this.openMenu = next;
+    if (next === "agent") {
+      cx.spawn(async (cx) => {
+        try {
+          const raw = await readTextFile(`${appHome()}/data/agent-chat/quota.json`);
+          if (raw) { this.quota = JSON.parse(raw); cx.notify(); }
+        } catch {}
+      });
+    }
+  }
+
+  toggleOrchPref(key, cx) {
+    const next = !this.config[key];
+    this.config = { ...this.config, [key]: next };
+    const at = Date.now();
+    this.lastOrchSync = at;
+    setShared(ORCH_PREFS_SYNC, {
+      autoSwap: Boolean(this.config.autoSwap),
+      waitReset: Boolean(this.config.waitReset),
+      at,
+    });
+    cx.spawn(async () => {
+      try {
+        const path = `${appHome()}/harness.json`;
+        const cur = await readTextFile(path);
+        await writeTextFile(path, patchHarnessJson(cur, { [key]: next }), cur);
+      } catch (e) {
+        notify({ title: "Non riesco a salvare harness.json", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  syncOrchPrefs(cx) {
+    const s = shared(ORCH_PREFS_SYNC);
+    if (!s || !s.at || s.at <= this.lastOrchSync) return;
+    this.lastOrchSync = s.at;
+    let changed = false;
+    if (typeof s.autoSwap === "boolean" && this.config.autoSwap !== s.autoSwap) {
+      this.config = { ...this.config, autoSwap: s.autoSwap };
+      changed = true;
+    }
+    if (typeof s.waitReset === "boolean" && this.config.waitReset !== s.waitReset) {
+      this.config = { ...this.config, waitReset: s.waitReset };
+      changed = true;
+    }
+    if (changed) cx.notify();
+  }
+
+  toggleCollabAgent(key) {
+    const allowed = this.allowed();
+    const cur = this.activeCollabAgents();
+    if (cur.includes(key)) {
+      if (cur.length <= 2) return;
+      this.collabAgents = cur.filter((a) => a !== key);
+    } else if (allowed.includes(key)) {
+      this.collabAgents = allowed.filter((a) => cur.includes(a) || a === key);
+    }
+  }
+
+  dropdownTrigger(id, t, { label, icon = null, dotColor = null, badgeColor = null, borderColor = null, open = false, enabled = true, onToggle }) {
+    return h_flex().id(id).h(24).px(8).gap(5).items_center().rounded(6).flex_none().text_size(11.5)
+      .bg(open ? t.selected : t.raised)
+      .text_color(enabled ? t.foreground : t.dim)
+      .border_1().border_color(open ? t.accent : (borderColor ?? t.border))
+      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(open ? t.selected : t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); onToggle(cx); cx.notify(); }))
+      .when(Boolean(dotColor), (el) => el.child(div().w(7).h(7).rounded(4).flex_none().bg(dotColor)))
+      .when(Boolean(icon), (el) => el.child(icon))
+      .child(div().flex_none().child(label))
+      .when(Boolean(badgeColor), (el) => el.child(div().w(5).h(5).rounded(3).flex_none().bg(badgeColor)))
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(open ? "▴" : "▾"));
+  }
+
+  dropdownPanel(id, t, width, children) {
+    return v_flex().pb(6).child(
+      v_flex().id(id).w(width).py(4).rounded(8).bg(t.surface).border_1().border_color(t.border).shadow_lg()
+        .on_click((_e, cx) => { cx.stop_propagation(); })
+        .children(children),
+    );
+  }
+
+  menuItem(id, t, { left = null, title, subtitle = null, right = null, rightColor = null, active = false, enabled = true, onClick }) {
+    return h_flex().id(id).px(10).py(5).gap(7).items_center()
+      .when(active, (el) => el.bg(t.selected))
+      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); cx.notify(); }))
+      .when(Boolean(left), (el) => el.child(left))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().text_size(12).text_color(enabled ? t.foreground : t.dim).truncate().child(title))
+        .when(Boolean(subtitle), (el) => el.child(div().text_size(10.5).text_color(t.dim).truncate().child(subtitle))))
+      .when(Boolean(right), (el) => el.child(div().flex_none().text_size(10.5).text_color(rightColor ?? t.dim).child(right)));
+  }
+
+  agentDropdown(t, allowed) {
+    const open = this.openMenu === "agent";
+    const isAuto = this.agent === "auto";
+    const activeAgent = AGENTS[this.agent];
+    const label = isAuto ? "Auto" : (activeAgent?.name ?? this.agent ?? "Claude");
+    const icon = isAuto ? autoIcon(t.accent) : (activeAgent?.icon() ?? null);
+    const trigger = this.dropdownTrigger("dd-agent", t, {
+      label,
+      icon,
+      badgeColor: this.config.autoSwap && allowed.length >= 2 ? t.working : null,
+      open,
+      enabled: !this.running,
+      onToggle: (cx) => this.toggleMenu("agent", cx),
+    });
+    const now = Date.now();
+    const checkMark = (on) => div().w(12).flex_none().text_size(11).text_color(on ? t.accent : t.dim).child(on ? "✓" : "");
+    const rows = [
+      this.menuItem("ag-opt-auto", t, {
+        left: h_flex().gap(5).items_center().flex_none().child(checkMark(isAuto)).child(autoIcon(t.accent)),
+        title: "Auto (meno carico)",
+        subtitle: "Sceglie l'agente più libero",
+        active: isAuto,
+        onClick: () => { this.agent = "auto"; this.openMenu = null; this.saveUiState(); },
+      }),
+      ...allowed.map((k) => {
+        const a = AGENTS[k];
+        const q = formatQuotaStatus(this.quota, k, now);
+        return this.menuItem("ag-opt-" + k, t, {
+          left: h_flex().gap(5).items_center().flex_none().child(checkMark(this.agent === k)).child(a.icon()),
+          title: a.name,
+          right: q.text,
+          rightColor: q.blocked || q.hot ? t.blocked : t.dim,
+          active: this.agent === k,
+          onClick: () => { this.agent = k; this.openMenu = null; this.saveUiState(); },
+        });
+      }),
+      div().h(1).my(4).bg(t.border),
+      this.menuItem("ag-pref-swap", t, {
+        left: checkMark(Boolean(this.config.autoSwap)),
+        title: "Auto-swap su rate limit",
+        subtitle: "Passa a un altro agente se bloccato",
+        onClick: (cx) => this.toggleOrchPref("autoSwap", cx),
+      }),
+      this.menuItem("ag-pref-wait", t, {
+        left: checkMark(Boolean(this.config.waitReset)),
+        title: "Attendi reset se tutti pieni",
+        subtitle: "Aspetta il reset invece di fermarsi",
+        onClick: (cx) => this.toggleOrchPref("waitReset", cx),
+      }),
+    ];
+    if (allowed.length < Object.keys(AGENTS).length) {
+      rows.push(div().px(10).pt(3).text_size(10).text_color(t.dim).child("Agenti limitati da .agents/config.json"));
+    }
+    return Popup.new("pop-agent", trigger).anchor("bottom_left")
+      .when(open, (el) => el.content(this.dropdownPanel("menu-agent", t, 265, rows)));
+  }
+
+  collabDropdown(t, allowed) {
+    const open = this.openMenu === "collab";
+    const curKey = allowed.length >= 2 && this.collabMode ? this.collabMode : "single";
+    const cur = COLLAB_MODES.find((c) => c.key === curKey) ?? COLLAB_MODES[0];
+    const activeSet = this.activeCollabAgents();
+    const label = curKey === "single" ? cur.short : `${cur.short} (${activeSet.length})`;
+    const trigger = this.dropdownTrigger("dd-collab", t, {
+      label,
+      borderColor: curKey !== "single" ? t.accent : null,
+      open,
+      enabled: !this.running,
+      onToggle: (cx) => this.toggleMenu("collab", cx),
+    });
+    const checkMark = (on) => div().w(12).flex_none().text_size(11).text_color(on ? t.accent : t.dim).child(on ? "✓" : "");
+    const rows = COLLAB_MODES.map((c) => {
+      const enabled = c.key === "single" || allowed.length >= 2;
+      return this.menuItem("cl-opt-" + c.key, t, {
+        left: checkMark(curKey === c.key),
+        title: c.name,
+        subtitle: enabled ? c.hint : "Servono almeno 2 agenti abilitati",
+        active: curKey === c.key,
+        enabled,
+        onClick: () => {
+          this.collabMode = c.key;
+          if (c.key !== "single" && (!this.collabAgents || this.collabAgents.length < 2)) {
+            this.collabAgents = [...allowed];
+          }
+          this.openMenu = null;
+          this.saveUiState();
+        },
+      });
+    });
+    if (curKey !== "single" && allowed.length >= 2) {
+      rows.push(div().h(1).my(4).bg(t.border));
+      rows.push(div().px(10).py(2).text_size(10).text_color(t.dim).child("Agenti partecipanti (min. 2)"));
+      for (const k of allowed) {
+        const included = activeSet.includes(k);
+        const canUncheck = !included || activeSet.length > 2;
+        rows.push(this.menuItem("cl-ag-" + k, t, {
+          left: h_flex().gap(5).items_center().flex_none()
+            .child(div().w(12).flex_none().text_size(11).text_color(included ? t.accent : t.dim).child(included ? "✓" : "○"))
+            .child(AGENTS[k].icon()),
+          title: AGENTS[k].name,
+          enabled: canUncheck,
+          onClick: () => this.toggleCollabAgent(k),
+        }));
+      }
+    }
+    return Popup.new("pop-collab", trigger).anchor("bottom_left")
+      .when(open, (el) => el.content(this.dropdownPanel("menu-collab", t, 280, rows)));
+  }
+
+  modeDropdown(t, mode) {
+    const open = this.openMenu === "mode";
+    const modeColor = t[mode.color] ?? t.accent;
+    const trigger = this.dropdownTrigger("dd-mode", t, {
+      label: mode.name,
+      dotColor: modeColor,
+      borderColor: modeColor,
+      open,
+      enabled: true,
+      onToggle: (cx) => this.toggleMenu("mode", cx),
+    });
+    const checkMark = (on) => div().w(12).flex_none().text_size(11).text_color(on ? t.accent : t.dim).child(on ? "✓" : "");
+    const rows = [
+      ...MODES.map((m) => this.menuItem("md-opt-" + m.key, t, {
+        left: h_flex().gap(5).items_center().flex_none()
+          .child(checkMark(this.mode === m.key))
+          .child(div().w(7).h(7).rounded(4).flex_none().bg(t[m.color] ?? t.accent)),
+        title: m.name,
+        subtitle: m.hint,
+        active: this.mode === m.key,
+        onClick: () => { this.mode = m.key; this.openMenu = null; this.saveUiState(); },
+      })),
+      div().h(1).my(4).bg(t.border),
+      div().px(10).py(2).text_size(10).text_color(t.dim).child("⇧Tab cambia modalità rapidamente"),
+    ];
+    return Popup.new("pop-mode", trigger).anchor("bottom_left")
+      .when(open, (el) => el.content(this.dropdownPanel("menu-mode", t, 265, rows)));
+  }
+
+  roleDropdown(t) {
+    const open = this.openMenu === "role";
+    const active = this.roles.find((r) => r.key === this.role) ?? null;
+    const trigger = this.dropdownTrigger("dd-role", t, {
+      label: `Ruolo: ${active ? active.name : "Generale"}`,
+      borderColor: active ? t.accent : null,
+      open,
+      enabled: !this.running,
+      onToggle: (cx) => this.toggleMenu("role", cx),
+    });
+    const checkMark = (on) => div().w(12).flex_none().text_size(11).text_color(on ? t.accent : t.dim).child(on ? "✓" : "");
+    const rows = [
+      this.menuItem("rl-opt-none", t, {
+        left: checkMark(!this.role),
+        title: "Generale",
+        active: !this.role,
+        onClick: () => { this.role = null; this.openMenu = null; this.saveUiState(); },
+      }),
+      ...this.roles.map((r) => this.menuItem("rl-opt-" + r.key, t, {
+        left: checkMark(this.role === r.key),
+        title: r.name,
+        active: this.role === r.key,
+        onClick: () => { this.role = r.key; this.openMenu = null; this.saveUiState(); },
+      })),
+    ];
+    return Popup.new("pop-role", trigger).anchor("bottom_left")
+      .when(open, (el) => el.content(this.dropdownPanel("menu-role", t, 210, rows)));
+  }
+
   render() {
     const t = theme();
     const allowed = this.allowed();
@@ -827,7 +1475,7 @@ export default class AgentChat extends View {
         const prev = shown[shown.length - 1];
         if (prev?.t === "tools") prev.list.push(e);
         else shown.push({ t: "tools", agent: e.agent, list: [e] });
-      } else if (["user", "text", "plan", "compact", "error", "done", "resumed"].includes(e.t)) {
+      } else if (["user", "text", "plan", "compact", "error", "done", "resumed", "handoff", "collab", "shell"].includes(e.t)) {
         if (e.t === "done" && !e.compact) for (let k = shown.length - 1; k >= 0 && shown[k].t !== "user"; k--) if (shown[k].t === "text") { shown[k] = { ...shown[k], last: true }; break; }
         shown.push(e);
       }
@@ -835,23 +1483,57 @@ export default class AgentChat extends View {
     const items = shown.map((e, i) => this.message(e, i, t)).filter(Boolean);
     if (this.running) {
       const secs = Math.max(0, Math.round((Date.now() - (this.runningSince ?? Date.now())) / 1000));
-      items.push(v_flex().id("live").gap(4).pr(30)
-        .child(h_flex().gap(6).items_center().text_size(11).text_color(t.working)
-          .child(AGENTS[this.runningAgent]?.icon() ?? div())
-          .child(`${this.runningCompact ? "Compatto il contesto di " : ""}${AGENTS[this.runningAgent]?.name ?? ""}${this.runningCompact ? "" : " sta lavorando"} · ${secs}s`))
-        .when(Boolean(this.live.trim()), (el) => el.child(div().text_size(13).text_color(t.foreground).child(this.md("live-md", this.live)))));
+      if (this.runningAgent === "shell") {
+        const liveOut = this.live.trimEnd();
+        const safeFence = liveOut.includes("```") ? "~~~~" : "```";
+        items.push(v_flex().id("live").gap(6).p(10).rounded(8).bg(t.surface).border_1().border_color(t.ansi6 ?? t.accent)
+          .child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.working)
+            .child(div().flex_none().text_color(t.ansi6 ?? t.accent).child("❯_"))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(this.runningCommand || "comando in corso…"))
+            .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`in esecuzione · ${secs}s`)))
+          .when(Boolean(liveOut), (el) => el.child(div().text_size(12).text_color(t.foreground).child(this.md("live-sh", `${safeFence}text\n${liveOut}\n${safeFence}`)))));
+      } else {
+        const runName = AGENTS[this.runningAgent]?.name ?? (this.runningAgent === "auto" ? "Auto" : (this.runningAgent ?? "Agente"));
+        const runIcon = AGENTS[this.runningAgent]?.icon() ?? (this.runningAgent === "auto" ? autoIcon(t.working) : div());
+        items.push(v_flex().id("live").gap(4).pr(30)
+          .child(h_flex().gap(6).items_center().text_size(11).text_color(t.working)
+            .child(runIcon)
+            .child(`${this.runningCompact ? "Compatto il contesto di " : ""}${runName}${this.runningCompact ? "" : " sta lavorando"} · ${secs}s`))
+          .when(Boolean(this.live.trim()), (el) => el.child(div().text_size(13).text_color(t.foreground).child(this.md("live-md", this.live)))));
+      }
     }
-    if (items.length !== this.lastCount || this.running) {
-      this.lastCount = items.length;
-      if (items.length) this.scroll.scroll_to_item(items.length - 1);
+    const empty = !shown.length && !this.running;
+    // Sentinella 1px in fondo: scroll_to_item su questa porta SEMPRE al fondo vero anche con messaggi lunghi.
+    if (!empty) items.push(div().id("chat-bottom").h(1).flex_none());
+    const nearBottom = () => {
+      try {
+        const cs = this.scroll.content_size();
+        const vs = this.scroll.viewport_size();
+        const off = this.scroll.offset();
+        if (!cs?.height || !vs?.height) return true;
+        return off.y + vs.height >= cs.height - 120;
+      } catch { return true; }
+    };
+    if (items.length) {
+      const countChanged = items.length !== this.lastCount;
+      if (countChanged) this.lastCount = items.length;
+      if (this.scrollPending > 0) {
+        this.scrollPending -= 1;
+        this.scroll.scroll_to_item(items.length - 1);
+      } else if (countChanged || (this.running && nearBottom())) {
+        this.scroll.scroll_to_item(items.length - 1);
+      }
     }
     // set_value (dettatura, invio, bozza) non manda "change": plainEnter confronta col testo all'ultimo disegno.
     this.lastValue = this.input.value();
-    const mode = MODES.find((m) => m.key === this.mode) ?? MODES[0];
-    const empty = !shown.length && !this.running;
+    const isShellDraft = this.lastValue.trimStart().startsWith("!");
+    const mode = MODES.find((m) => m.key === (this.mode ?? this.config.defaultMode)) ?? MODES[MODES.length - 1];
 
     return v_flex().id("agent-chat").size_full().bg(t.background).text_size(13)
+      .on_click((_e, cx) => { if (this.openMenu) { this.openMenu = null; cx.notify(); } })
+      .on_drop((e, cx) => this.addFiles(e.paths, cx))
       .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.openMenu) { this.openMenu = null; cx.stop_propagation(); cx.notify(); return; }
         if (this.mention && this.mentionKey(e, cx)) return;
         if (e.key === "tab" && e.modifiers.shift) { this.cycleMode(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "enter" && e.modifiers.platform) { this.send(cx); cx.stop_propagation(); }
@@ -866,7 +1548,7 @@ export default class AgentChat extends View {
         .child(this.smallButton("add-repo", t, "+ Repo", (cx) => this.addRepo(cx)))
         .child(div().min_w(0).text_size(11).text_color(t.dim).truncate().child(this.events.find((e) => e.t === "user")?.text.split("\n")[0].slice(0, 60) ?? this.events.find((e) => e.t === "resumed")?.title?.slice(0, 60) ?? "Nuova chat"))
         .child(div().flex_1())
-        .child(this.smallButton("new-chat", t, "+ Nuova chat", () => run("tab.new", { name: "Chat", mod: "agent-chat", props: { folder: this.folder, chat: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), agent: this.agent, mode: this.mode } })))
+        .child(this.smallButton("new-chat", t, "+ Nuova chat", () => run("tab.new", { name: "Chat", mod: "agent-chat", props: { folder: this.folder, chat: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), agent: this.agent, collabMode: this.collabMode, role: this.role } })))
         .child(this.smallButton("toggle-tasks", t, "Task", () => run("layout.toggle", { id: "tasks" }))))
       // Banner harness mancante
       .when(!this.hasHarness && this.folder !== home() && this.folder !== "/", (el) => el.child(h_flex().flex_none().mx(14).mt(10).px(12).py(8).gap(10).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border)
@@ -874,9 +1556,10 @@ export default class AgentChat extends View {
         .child(this.pill("init-h", t, "Installa harness", true, t.accent, (cx) => this.initHarness(cx)))))
       // Messaggi
       .child(v_flex().id("chat-scroll").flex_1().min_h(0).px(18).py(14).gap(12).overflow_y_scrollbar().track_scroll(this.scroll)
+        .on_click((_e, cx) => { if (this.openMenu) { this.openMenu = null; cx.notify(); } })
         .when(empty, (el) => el.child(v_flex().gap(6).pt(40).items_center().text_color(t.dim)
           .child(div().text_size(15).text_color(t.foreground).child("Su cosa lavoriamo?"))
-          .child(div().text_size(12).child("Parti in Piano per farti proporre un piano, poi passa ad Auto per eseguirlo."))
+          .child(div().text_size(12).child("⇧Tab cambia modalità (Piano · Modifiche · Auto) · ! esegue comandi nel terminale."))
           .child(div().text_size(12).child(`Progetto: ${tilde(this.folder)}`))
           .child(div().text_size(12).child(this.repos.length
             ? `Repository collegati: ${this.repos.map((r) => baseName(r.path)).join(", ")}`
@@ -885,7 +1568,12 @@ export default class AgentChat extends View {
       // Composer
       .child(v_flex().flex_none().px(14).pt(8).pb(12).gap(8).border_t_1().border_color(t.border).bg(t.chrome)
         .when(Boolean(this.mention), (el) => el.child(this.mentionList(t)))
-        .child(div().rounded(8).border_1().border_color(t[mode.color] ?? t.accent).bg(t.background).px(4).py(2)
+        .when(this.attachments.length > 0, (el) => el.child(h_flex().gap(8).flex_wrap().items_end()
+          .children(this.attachments.map((p, k) => v_flex().gap(2).items_center()
+            .child(this.thumb("at" + k, p, t, 64))
+            .child(div().id("atx" + k).text_size(10.5).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+              .on_click((_e, cx) => { this.attachments = this.attachments.filter((x) => x !== p); cx.notify(); }).child("Togli"))))))
+        .child(div().rounded(8).border_1().border_color(isShellDraft ? (t.ansi6 ?? t.accent) : (t[mode.color] ?? t.accent)).bg(t.background).px(4).py(2)
           .key_context("AgentChatComposer")
           .on_action("agent_chat_enter", (_e, cx) => { this.enterKey(cx); cx.notify(); })
           .on_action("agent_chat_newline", (_e, cx) => { this.newline(); cx.notify(); })
@@ -895,14 +1583,16 @@ export default class AgentChat extends View {
           .on_action("agent_chat_escape", (_e, cx) => this.mentionAction("escape", cx))
           .child(Textarea.new(this.input).w_full().text_size(13).text_color(t.foreground)))
         .child(h_flex().gap(6).items_center()
-          .children(Object.entries(AGENTS).map(([k, a]) => this.pill("ag-" + k, t, a.name, this.agent === k, t.accent, () => { this.agent = k; }, allowed.includes(k) && !this.running, a.icon())))
-          .child(div().w(10))
-          .children(MODES.map((m) => this.pill("md-" + m.key, t, m.name, this.mode === m.key, t[m.color] ?? t.accent, () => { this.mode = m.key; })))
-          .child(div().flex_1().text_size(10.5).text_color(t.dim).pl(6).overflow_hidden().child(mode.hint + (allowed.length < 2 ? " · agenti limitati da .agents/config.json" : "")))
+          .child(this.agentDropdown(t, allowed))
+          .child(this.collabDropdown(t, allowed))
+          .child(this.modeDropdown(t, mode))
+          .when(this.roles.length > 0, (el) => el.child(this.roleDropdown(t)))
+          .child(div().flex_1().min_w(0).text_size(10.5).text_color(isShellDraft ? (t.ansi6 ?? t.accent) : t.dim).pl(4).truncate().child(isShellDraft ? `Terminale · esegue in ${baseName(this.folder)} (0 token · output nel contesto)` : mode.hint))
+          .child(this.pill("img", t, "+ Immagine", false, t.accent, (cx) => this.pickImages(cx), !this.running))
           .child(this.dictPill(t))
           .child(this.running
             ? this.pill("stop", t, "Stop (Esc)", true, t.blocked, (cx) => this.stop(cx))
-            : this.pill("send", t, "Invia ↵", true, t.accent, (cx) => this.send(cx))))
+            : this.pill("send", t, isShellDraft ? "Esegui ↵" : "Invia ↵", true, isShellDraft ? (t.ansi6 ?? t.accent) : t.accent, (cx) => this.send(cx))))
         .child(this.statusRow(t)));
   }
 
@@ -972,12 +1662,13 @@ export default class AgentChat extends View {
 
   // Attiva o disattiva l'auto-compact dal dial nella barra di stato e salva la scelta in harness.json.
   toggleAutoCompact(cx) {
-    const next = !isAutoCompactEnabled(this.config, this.agent);
+    const target = this.compactTarget();
+    const next = !isAutoCompactEnabled(this.config, target);
     this.config = { ...this.config, autoCompact: next };
-    if (next && compactThreshold(this.config, this.agent) === 0) {
+    if (next && compactThreshold(this.config, target) === 0) {
       const prev = this.config.compactAt;
       const map = prev && typeof prev === "object" ? { ...prev } : { ...DEFAULT_COMPACT_AT };
-      map[this.agent] = DEFAULT_COMPACT_AT[this.agent] ?? 120000;
+      map[target] = DEFAULT_COMPACT_AT[target] ?? 120000;
       this.config.compactAt = map;
     }
     const at = Date.now();
@@ -1005,7 +1696,7 @@ export default class AgentChat extends View {
   }
 
   autoCompactDial(t) {
-    const on = isAutoCompactEnabled(this.config, this.agent);
+    const on = isAutoCompactEnabled(this.config, this.compactTarget());
     return h_flex().id("auto-compact-dial").gap(5).items_center().flex_none().cursor_pointer()
       .px(5).py(1).rounded(5)
       .hover((s) => s.bg(t.hover))
@@ -1019,18 +1710,19 @@ export default class AgentChat extends View {
         .child(div().w(8).h(8).rounded(4).bg(on ? "#ffffff" : t.dim)));
   }
 
-  // Branch del worktree · contesto della chat (con soglia auto-compact, dial e pulsante Compatta) · quota Claude · token Gemini di oggi
+  // Branch del worktree · contesto della chat (con soglia auto-compact, dial e pulsante Compatta) · quote Claude / Codex / Gemini
   statusRow(t) {
     const bits = [];
     if (this.wt) bits.push({ text: `worktree · ${this.wt.branch}`, hot: false });
-    const ctx = latestContext(this.events, this.agent);
-    const limit = compactThreshold(this.config, this.agent);
+    const target = this.compactTarget();
+    const ctx = latestContext(this.events, target);
+    const limit = compactThreshold(this.config, target);
     if (ctx) {
       const cap = limit ? ` / ${kTok(limit)}` : "";
-      bits.push({ text: `contesto ${AGENTS[this.agent]?.name ?? ""} ${kTok(ctx)}${cap}`, hot: Boolean(limit && ctx >= limit * 0.8) });
+      bits.push({ text: `contesto ${AGENTS[target]?.name ?? ""} ${kTok(ctx)}${cap}`, hot: Boolean(limit && ctx >= limit * 0.8) });
     }
     bits.push(...quotaLine(this.quota));
-    const showCompact = !this.running && canCompact(this.events, this.agent);
+    const showCompact = !this.running && canCompact(this.events, target);
     const row = h_flex().gap(8).items_center().text_size(10.5).overflow_hidden();
     bits.forEach((b, i) => row.child(div().flex_none().text_color(b.hot ? t.blocked : t.dim).child((i ? "· " : "") + b.text)));
     row.child(div().flex_1());
