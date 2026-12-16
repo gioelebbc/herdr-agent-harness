@@ -23,6 +23,7 @@ Pensato per chi deve usare agenti diversi su progetti diversi (vincoli del clien
 | **Skill e MCP** | Una sola fonte nel progetto: `.agents/skills/` (Gemini le legge da lì, Claude tramite link in `.claude/skills/`) e `.agents/mcp.json` (copiato in `.mcp.json` per Claude e in un plugin di progetto per Gemini). Niente nelle configurazioni globali. |
 | **Comandi rapidi** (⌘⇧K) | Stato e pulsanti per i servizi locali: dashboard di revisione, giro di request-loop, account di Claude Swap, Docker, ambiente di sviluppo. Solo macOS. |
 | **Revisione** (⌘⇧R) | Le richieste di request-loop da provare o da rilasciare; se la dashboard è spenta la accende prima di aprirla. |
+| **Anteprima HTML** | I file `.html` (es. i mockup scritti da un agente) si aprono nel lettore come pagina vera: Chrome headless la fotografa intera e la tab mostra l'immagine in scala, **Desktop** (1440 px) o **Mobile** (390 px), aggiornata quando il file cambia. **Apri nel browser** per cliccarci dentro. Serve Chrome (o Chromium, Edge, Brave; altrimenti `HTML_SHOT_CHROME`). |
 | **Compattazione contesto** | Pulsante **Compatta** nella barra di stato della chat (o comando `agent-chat.compact` dalla palette) e **auto-compact** oltre una soglia di token configurabile (default: 120k Claude, 250k Gemini), con uno switch on/off nella stessa barra. L'agente corrente scrive un handoff compatto in modalità Piano, la sessione si azzera e il turno successivo riparte pulito. |
 | **Dettatura** (⌘⇧M nella chat) | ffmpeg registra, whisper.cpp trascrive sul tuo computer: l'audio non esce e viene cancellato subito. |
 
@@ -112,8 +113,9 @@ Opzioni in `dictation.json` (vedi `examples/dictation.json`): `device` (nome o i
 - **`harness/sessions.mjs`**: cronologia; legge solo inizio e fine dei file di sessione.
 - **`harness/agents-setup.mjs`**: skill e MCP condivisi (scan, condivisione, allineamento).
 - **`harness/dictate.mjs`**: registra e trascrive.
+- **`harness/html-shot.mjs`**: screenshot di una pagina HTML intera con Chrome headless, senza dipendenze (`node html-shot.mjs pagina.html out.png [larghezza] [mobile]`).
 - **`harness/copy-rich.mjs`**: Markdown → HTML negli appunti (macOS; altrove solo testo). `--html` stampa l'HTML.
-- **`mods/`**: le interfacce in Herdr (`agent-chat` + `compact.js`, `agent-tasks`, `agent-setup`, `plan-view` = lettore di file e piani, `progetti`, `rapidi`, `revisione`, `files-md` = copia del pannello Files di Herdr che mostra il Markdown formattato e carica file).
+- **`mods/`**: le interfacce in Herdr (`agent-chat` + `compact.js`, `agent-tasks`, `agent-setup`, `plan-view` = lettore di file, piani e anteprima HTML, `progetti`, `rapidi`, `revisione`, `files-md` = copia del pannello Files di Herdr che mostra il Markdown formattato e carica file).
 - **`layouts/harness.json`**: il layout `main` di Herdr con la colonna Task a destra e `files-md` al posto di `files`.
 
 I dati locali (chat, quota, stato della dettatura, modello) stanno in `~/.config/herdr-app/data/` e non sono nel repository.

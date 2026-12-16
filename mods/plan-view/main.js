@@ -1,9 +1,11 @@
 // Lettore di file in una tab: Markdown formattato (qualsiasi .md), piani (.agents/plans/*.md)
-// con i bottoni per eseguirli o farli rivedere, CHANGELOG, e file di testo/codice in sola lettura.
+// con i bottoni per eseguirli o farli rivedere, CHANGELOG, file di testo/codice in sola lettura
+// e pagine HTML: Herdr non ha una vista web, quindi Chrome headless (harness/html-shot.mjs) le fotografa
+// intere, desktop o mobile, e qui si vede l'immagine in scala. "Apri nel browser" per provarle davvero.
 // Si ricarica quando il file cambia. I link nel Markdown si aprono qui (file) o nel browser (web).
-// Props: { file, folder? }   folder = progetto in cui aprire le chat (default: cartella del file)
+// Props: { file, folder?, device? }   folder = progetto in cui aprire le chat (default: cartella del file); device = "mobile" per le pagine HTML
 
-import { View, div } from "gpui-kit";
+import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, Editor, EditorState } from "gpui-base";
 import { readTextFile, theme, props, run, home, watchFolder, exec, settings, notify, appHome } from "herdr";
 
@@ -15,6 +17,9 @@ const dirName = (p) => (p ?? "").replace(/\/[^/]*$/, "");
 const tilde = (p) => (p && p.startsWith(home() + "/") ? "~" + p.slice(home().length) : p);
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const isMarkdown = (p) => /\.(md|markdown|mdx)$/i.test(p ?? "");
+const isHtml = (p) => /\.(html?|xhtml)$/i.test(p ?? "");
+const DEVICES = { desktop: { width: 1440, mobile: 0, label: "Desktop" }, mobile: { width: 390, mobile: 1, label: "Mobile" } };
+const shQuote = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
 
 // "# Piano: titolo" + righe "- Task: T-012" in testa → { title, meta, body }
 function parsePlan(text, file) {
@@ -76,19 +81,29 @@ export default class PlanView extends View {
     this.file = p.file;
     this.kind = /CHANGELOG\.md$/i.test(this.file ?? "") ? "changelog"
       : /\/\.agents\/plans\/[^/]+\.md$/.test(this.file ?? "") ? "plan"
-      : isMarkdown(this.file) ? "markdown" : "code";
+      : isMarkdown(this.file) ? "markdown" : isHtml(this.file) ? "html" : "code";
     this.folder = p.folder ?? (this.kind === "plan" ? this.file.replace(/\/\.agents\/plans\/[^/]+$/, "") : dirName(this.file));
     this.text = null;
     this.missing = false;
     this.binary = false;
     this.source = false; // Markdown: mostra il sorgente invece del testo formattato
     this.code = null;
+    // HTML: { path, width, height, cut } dell'ultimo screenshot, errore, dispositivo, larghezza visibile.
+    this.shot = null; this.shotError = null; this.shooting = false; this.shotKey = null;
+    this.device = p.device === "mobile" ? "mobile" : "desktop"; this.viewW = 0; this.repaint = 0;
+    if (this.kind === "html") {
+      // L'immagine nuova si carica dopo il disegno: ridisegno qualche volta perché compaia senza muovere il mouse.
+      cx.timer.every(400, (cx) => { if (this.repaint > 0) { this.repaint--; cx.notify(); } });
+      // Screenshot rimasti da tab chiuse male: via quelli più vecchi di un giorno.
+      exec("/usr/bin/find", [`${appHome()}/data/html-preview`, "-name", "*.png", "-mtime", "+0", "-delete"]).catch(() => {});
+    }
     this.config = { agents: ["claude", "gemini"], defaultAgent: "claude" };
     cx.spawn(async (cx) => {
       try { const c = await readTextFile(`${this.folder}/.agents/config.json`); if (c) this.config = { ...this.config, ...JSON.parse(c) }; } catch {}
       for (;;) {
         await this.load();
         cx.notify();
+        if (this.kind === "html") { await this.shoot(cx); cx.notify(); }
         await watchFolder(dirName(this.file));
       }
     });
@@ -111,6 +126,61 @@ export default class PlanView extends View {
         value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file troncato)" : text,
         syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
     }
+  }
+
+  // Screenshot della pagina con Chrome headless, rifatto solo se cambiano il file o il dispositivo.
+  // Ogni screenshot ha un nome nuovo (Herdr tiene in cache le immagini per percorso); il precedente si cancella.
+  // image() legge solo percorsi relativi alla cartella di Herdr (appHome), per questo sta in data/html-preview/.
+  async shoot(cx) {
+    if (this.text === null || this.binary) return;
+    const key = `${this.device}:${this.text.length}:${this.text}`;
+    if (key === this.shotKey || this.shooting) return;
+    this.shooting = true; this.shotError = null; cx?.notify();
+    const d = DEVICES[this.device];
+    const out = `${appHome()}/data/html-preview/${newId()}.png`;
+    const script = `mkdir -p ${shQuote(dirName(out))} && node ${shQuote(appHome() + "/harness/html-shot.mjs")} ${shQuote(this.file)} ${shQuote(out)} ${d.width} ${d.mobile}`;
+    try {
+      const r = await exec("/bin/zsh", ["-lc", script]);
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "screenshot non riuscito");
+      const size = JSON.parse(r.stdout.trim().split("\n").pop());
+      const old = this.shot?.path;
+      this.shot = { path: out, ...size };
+      this.shotKey = key;
+      this.repaint = 4;
+      if (old) exec("/bin/rm", ["-f", old]).catch(() => {});
+    } catch (e) {
+      this.shotError = String(e?.message ?? e);
+    }
+    this.shooting = false;
+    // Il file è cambiato mentre fotografavo: rifai.
+    if (`${this.device}:${this.text.length}:${this.text}` !== this.shotKey && !this.shotError) await this.shoot(cx);
+  }
+
+  setDevice(device, cx) {
+    if (this.device === device) return;
+    this.device = device;
+    cx.spawn(async (cx) => { await this.shoot(cx); cx.notify(); });
+  }
+
+  async close() {
+    if (this.shot?.path) await exec("/bin/rm", ["-f", this.shot.path]).catch(() => {});
+  }
+
+  htmlBody(t) {
+    const body = v_flex().id("html-scroll").flex_1().min_h(0).overflow_y_scrollbar().bg(t.chrome).p(16).items_center()
+      .on_size_change((size, cx) => { const w = Math.round(size.width); if (w !== this.viewW) { this.viewW = w; cx.notify(); } });
+    if (!this.shot) {
+      return body.child(v_flex().gap(8).items_center().pt(40)
+        .child(div().text_size(13).text_color(this.shotError ? t.ansi1 : t.dim).child(this.shotError ? "Non riesco a fare l'anteprima" : "Preparo l'anteprima con Chrome…"))
+        .when(Boolean(this.shotError), (el) => el.child(div().max_w(600).text_size(11.5).text_color(t.dim).child(this.shotError))));
+    }
+    const avail = Math.max(200, (this.viewW || 900) - 32);
+    const scale = Math.min(1, avail / this.shot.width);
+    return body
+      .child(div().flex_none().rounded(6).border_1().border_color(t.border).overflow_hidden()
+        .child(image(this.shot.path.slice(appHome().length + 1)).w(Math.round(this.shot.width * scale)).h(Math.round(this.shot.height * scale))))
+      .when(Boolean(this.shot.cut), (el) => el.child(div().pt(8).text_size(11.5).text_color(t.dim).child("Pagina molto lunga: l'anteprima si ferma qui. Aprila nel browser per vederla tutta.")))
+      .when(Boolean(this.shotError), (el) => el.child(div().pt(8).text_size(11.5).text_color(t.ansi1).child("Ultimo aggiornamento non riuscito: " + this.shotError)));
   }
 
   // Copia il file come testo formattato (HTML) + testo semplice: incollato in Teams/Outlook tiene la formattazione.
@@ -183,9 +253,13 @@ export default class PlanView extends View {
         .child(v_flex().flex_1().min_w(0).gap(3)
           .child(div().text_size(big ? 17 : 14).text_color(t.foreground).truncate().child(plan.title))
           .child(div().text_size(11.5).text_color(t.dim).truncate().child(this.rel(this.file))))
-        .when(this.kind !== "code", (el) => el.child(this.btn("copy-rich", t, "Copia per Teams", () => this.copyRich())))
-        .when(this.kind !== "code", (el) => el.child(this.btn("toggle-src", t, this.source ? "Formattato" : "Sorgente", () => { this.source = !this.source; })))
-        .child(this.btn("open-sys", t, "Apri con l'app", () => exec("/usr/bin/open", [this.file])))
+        .when(this.kind === "html" && !this.source, (el) => el
+          .when(this.shooting, (el) => el.child(div().text_size(11).text_color(t.dim).child("aggiorno…")))
+          .child(this.btn("dev-desktop", t, "Desktop", (cx) => this.setDevice("desktop", cx), { primary: this.device === "desktop" }))
+          .child(this.btn("dev-mobile", t, "Mobile", (cx) => this.setDevice("mobile", cx), { primary: this.device === "mobile" })))
+        .when(this.kind !== "code" && this.kind !== "html", (el) => el.child(this.btn("copy-rich", t, "Copia per Teams", () => this.copyRich())))
+        .when(this.kind !== "code", (el) => el.child(this.btn("toggle-src", t, this.source ? (this.kind === "html" ? "Anteprima" : "Formattato") : "Sorgente", () => { this.source = !this.source; })))
+        .child(this.btn("open-sys", t, this.kind === "html" ? "Apri nel browser" : "Apri con l'app", () => exec("/usr/bin/open", [this.file])))
         .child(this.btn("reveal", t, "Finder", () => exec("/usr/bin/open", ["-R", this.file]))))
       .when(Object.keys(plan.meta).length > 0, (el) => el.child(h_flex().gap(6).flex_wrap()
         .when(Boolean(plan.meta.task), (el) => el.child(this.pill("m-task", t, plan.meta.task)))
@@ -202,6 +276,7 @@ export default class PlanView extends View {
       const font = settings();
       return root.child(header).child(Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0));
     }
+    if (this.kind === "html") return root.child(header).child(this.htmlBody(t));
     const body = v_flex().id("plan-scroll").flex_1().min_h(0).overflow_y_scrollbar().px(24).py(18)
       .child(div().max_w(860).text_size(13.5).text_color(t.foreground)
         .child(TextView.markdown("plan-md", plan.body || "_Vuoto._").selectable(true)
