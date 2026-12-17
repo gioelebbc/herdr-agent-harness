@@ -17,15 +17,22 @@ const MODES = {
   gemini: { plan: "plan", edits: "accept-edits", auto: "auto" },
 };
 
+// Comandi di terminale che leggono e basta: consentiti anche in Piano e Modifiche (e quindi nei
+// round del Confronto, che girano in Piano). Senza, Gemini si ferma al primo `ls`.
+const READ_ONLY_COMMANDS = [
+  "ls", "pwd", "cat", "head", "tail", "wc", "grep", "tree", "stat", "du", "file",
+  "git status", "git log", "git diff", "git show", "git branch", "git ls-files", "git rev-parse", "git remote -v",
+];
+
 const CLAUDE_ALLOW = {
-  plan: ["Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch"],
-  edits: ["Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Edit", "MultiEdit", "Write", "NotebookEdit"],
+  plan: ["Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", ...READ_ONLY_COMMANDS.map((c) => `Bash(${c}:*)`)],
+  edits: ["Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Edit", "MultiEdit", "Write", "NotebookEdit", ...READ_ONLY_COMMANDS.map((c) => `Bash(${c}:*)`)],
   auto: [],
 };
 
 const GEMINI_ALLOW = {
-  plan: ["read_file(*)", "read_url(*)"],
-  edits: ["read_file(*)", "read_url(*)", "write_file(*)"],
+  plan: ["read_file(*)", "read_url(*)", ...READ_ONLY_COMMANDS.map((c) => `command(${c})`)],
+  edits: ["read_file(*)", "read_url(*)", "write_file(*)", ...READ_ONLY_COMMANDS.map((c) => `command(${c})`)],
   auto: ["read_file(*)", "read_url(*)", "write_file(*)", "command(*)", "execute_url(*)", "mcp(*)"],
 };
 
