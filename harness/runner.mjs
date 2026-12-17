@@ -1102,6 +1102,8 @@ async function runReviewMode() {
   let currentPrompt = originalPrompt;
   let builderSession = requestedAgent === builder ? initialSession : null;
   let totalTokens = 0;
+  // Ultima review ricevuta: se a fine giri chiede ancora correzioni, il turno chiude con un avviso.
+  let lastReview = null;
 
   for (let round = 1; round <= maxReviewRounds; round++) {
     emit({
@@ -1206,11 +1208,28 @@ async function runReviewMode() {
       return 0;
     }
 
-    if (!reviewRes.ok || isReviewApproved(reviewRes.text) || round >= maxReviewRounds) {
+    const approved = reviewRes.ok && isReviewApproved(reviewRes.text);
+    lastReview = { ok: reviewRes.ok, approved, agent: reviewer, round };
+    if (!reviewRes.ok || approved || round >= maxReviewRounds) {
       break;
     }
 
     currentPrompt = buildFixPrompt(originalPrompt, reviewer, reviewRes.text, AGENT_NAMES);
+  }
+
+  // Limite di giri raggiunto con la review che chiede ancora correzioni: lo si dice chiaramente,
+  // invece di chiudere il turno come se fosse tutto a posto.
+  const reviewPending = Boolean(lastReview?.ok && !lastReview.approved);
+  if (reviewPending) {
+    const reviewerName = AGENT_NAMES[lastReview.agent] ?? lastReview.agent;
+    emit({
+      t: "collab",
+      mode: "review",
+      phase: "pending",
+      round: lastReview.round,
+      agents: [lastReview.agent],
+      label: `⚠ Builder + Reviewer · Limite di ${maxReviewRounds} giri raggiunto: restano correzioni aperte di ${reviewerName}. Scrivi «sistema» per continuare`,
+    });
   }
 
   updateLedger({ dir, cwd, events: readEvents(), agentNames: AGENT_NAMES });
@@ -1219,6 +1238,9 @@ async function runReviewMode() {
       t: "done",
       secs: Math.round((Date.now() - started) / 1000),
       ok: true,
+      // Il builder non ha ancora letto l'ultima review: compact.js la include nel suo prossimo contesto.
+      collab: "review",
+      ...(reviewPending ? { reviewPending: true } : {}),
       ...(totalTokens ? { tokens: totalTokens } : {}),
     },
     builder

@@ -344,3 +344,26 @@ test("resolveChatSelection defaults to auto and preserves user choices across re
   });
   assert.deepEqual(restricted, { agent: "claude", mode: "auto", collabMode: "single", role: null });
 });
+
+test("buildContextFor passes the reviewer's last review to the builder after Builder + Reviewer", () => {
+  const events = [
+    { t: "user", agent: "gemini", text: "Implementa la pagina progetti" },
+    { t: "collab", mode: "review", phase: "build", round: 1, agents: ["gemini"] },
+    { t: "text", agent: "gemini", text: "Pagina fatta" },
+    { t: "collab", mode: "review", phase: "review", round: 1, agents: ["claude"] },
+    { t: "text", agent: "claude", text: "CHANGES_REQUESTED\n1. Manca il 404" },
+    { t: "collab", mode: "review", phase: "pending", round: 1, agents: ["claude"] },
+    { t: "done", agent: "gemini", ok: true, collab: "review", reviewPending: true },
+    { t: "user", agent: "gemini", text: "sistema" },
+  ];
+  const ctx = buildContextFor(events, "gemini");
+  assert.match(ctx, /### Claude\nCHANGES_REQUESTED/);
+  assert.match(ctx, /### Utente\nsistema/);
+  assert.doesNotMatch(ctx, /Implementa la pagina progetti/);
+  assert.doesNotMatch(ctx, /Pagina fatta/);
+
+  // Dopo un turno normale del builder la review non viene ripetuta.
+  events.push({ t: "text", agent: "gemini", text: "Sistemato" });
+  events.push({ t: "done", agent: "gemini", ok: true });
+  assert.equal(buildContextFor(events, "gemini"), "");
+});

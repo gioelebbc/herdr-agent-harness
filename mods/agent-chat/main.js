@@ -390,13 +390,13 @@ export default class AgentChat extends View {
     const plan = last.slice(0, last.indexOf(done) + 50).find((e) => e.t === "plan" && e.at >= (this.runningSince ?? 0) - 1000);
     const text = last.find((e) => e.t === "text");
     const error = last.find((e) => e.t === "error" && e.at >= (this.runningSince ?? 0) - 1000);
-    const blocked = Boolean(plan) || !done.ok;
+    const blocked = Boolean(plan) || !done.ok || Boolean(done.reviewPending);
     playSound(blocked ? "blocked" : "done");
     if (!this.viewing()) {
       notify({
-        title: done.stopped ? `${who} interrotto · ${baseName(this.wt ? this.wt.main : this.folder)}` : !done.ok ? `${who}: errore · ${baseName(this.wt ? this.wt.main : this.folder)}` : plan ? `${who} ha un piano da approvare · ${baseName(this.wt ? this.wt.main : this.folder)}` : `${who} ha finito · ${baseName(this.wt ? this.wt.main : this.folder)}`,
+        title: done.stopped ? `${who} interrotto · ${baseName(this.wt ? this.wt.main : this.folder)}` : !done.ok ? `${who}: errore · ${baseName(this.wt ? this.wt.main : this.folder)}` : plan ? `${who} ha un piano da approvare · ${baseName(this.wt ? this.wt.main : this.folder)}` : done.reviewPending ? `${who}: restano correzioni della review · ${baseName(this.wt ? this.wt.main : this.folder)}` : `${who} ha finito · ${baseName(this.wt ? this.wt.main : this.folder)}`,
         body: ((error && !done.ok ? error.text : text?.text) ?? "").replace(/[#*`>]/g, "").split("\n").find((l) => l.trim())?.slice(0, 140) ?? "",
-        level: !done.ok ? "error" : plan ? "warning" : "success",
+        level: !done.ok ? "error" : plan || done.reviewPending ? "warning" : "success",
         timeout: 12000,
         action: this.myPane ? { name: "pane.focus", args: { pane: this.myPane } } : undefined,
       });
@@ -854,7 +854,7 @@ export default class AgentChat extends View {
     }
     if (e.t === "done") {
       if ((e.compact && e.ok) || e.agent === "shell") return null;
-      const bits = [e.ok ? "fatto" : e.stopped ? "interrotto" : "finito con errori", `${e.secs ?? 0}s`];
+      const bits = [e.ok ? (e.reviewPending ? "fatto · restano correzioni della review" : "fatto") : e.stopped ? "interrotto" : "finito con errori", `${e.secs ?? 0}s`];
       if (e.tokens) bits.push(`${Math.round(e.tokens / 100) / 10}k token`);
       return h_flex().id("m" + i).gap(8).items_center().text_size(10.5).text_color(t.dim)
         .child(div().h(1).flex_1().bg(t.border)).child(`${who} · ${bits.join(" · ")}`).child(div().h(1).flex_1().bg(t.border));

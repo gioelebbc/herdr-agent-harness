@@ -16,6 +16,7 @@ import {
   buildReviewerPrompt,
   buildFixPrompt,
 } from "../harness/handoff.mjs";
+import { buildContextFor } from "../mods/agent-chat/compact.js";
 
 const RUNNER = path.resolve(import.meta.dirname, "../harness/runner.mjs");
 
@@ -678,6 +679,70 @@ JSON`);
     const done = events.find((e) => e.t === "done");
     assert.equal(done.ok, true);
     assert.equal(done.agent, "claude");
+    assert.equal(done.reviewPending, undefined);
+    assert.equal(events.some((e) => e.t === "collab" && e.phase === "pending"), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("orchestrator: --collab review warns when the round limit ends with CHANGES_REQUESTED", () => {
+  const tmp = makeTmpDir();
+  const binDir = path.join(tmp, "bin");
+  const dataDir = path.join(tmp, "data");
+  const chatDir = path.join(dataDir, "chat-review-pending");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(chatDir, { recursive: true });
+
+  try {
+    initGitRepo(tmp);
+    makeFakeBin(binDir, "claude", `printf "export const v = 2;\\n" > "${tmp}/app.js"
+cat <<JSON
+{"type":"system","subtype":"init","session_id":"c-pend","model":"claude-sonnet"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Implementata versione 2."}]}}
+{"type":"result","is_error":false,"usage":{"input_tokens":120,"output_tokens":40}}
+JSON`);
+    makeFakeBin(binDir, "codex", `cat > /dev/null
+cat <<JSON
+{"type":"thread.started","thread_id":"cx-pend"}
+{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"CHANGES_REQUESTED\\n1. Manca la gestione del 404."}}
+{"type":"turn.completed","usage":{"input_tokens":80,"output_tokens":30}}
+JSON`);
+
+    const promptFile = path.join(chatDir, "prompt.txt");
+    fs.writeFileSync(promptFile, "Aggiorna la costante v in app.js");
+
+    execFileSync(
+      process.execPath,
+      [
+        RUNNER,
+        "--agent", "claude",
+        "--mode", "edits",
+        "--collab", "review",
+        "--max-review-rounds", "1",
+        "--allowed", "claude,codex",
+        "--collab-agents", "claude,codex",
+        "--cwd", tmp,
+        "--dir", chatDir,
+        "--prompt-file", promptFile,
+      ],
+      { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` } }
+    );
+
+    const events = readJsonl(path.join(chatDir, "events.jsonl"));
+    const pending = events.find((e) => e.t === "collab" && e.phase === "pending");
+    assert.ok(pending, "manca l'avviso di correzioni aperte");
+    assert.match(pending.label, /Limite di 1 giri raggiunto/);
+
+    const done = events.find((e) => e.t === "done");
+    assert.equal(done.ok, true);
+    assert.equal(done.agent, "claude");
+    assert.equal(done.collab, "review");
+    assert.equal(done.reviewPending, true);
+
+    // Al turno dopo il builder riceve la review che non ha mai letto.
+    const ctx = buildContextFor(events, "claude");
+    assert.match(ctx, /Manca la gestione del 404/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -338,10 +338,16 @@ export function buildContextFor(
 
   let lastDone = -1;
   let lastCompact = -1;
+  let lastOwnOut = -1;
   events.forEach((e, i) => {
     if (e.agent !== agent) return;
-    if (e.t === "done" && !e.compact) lastDone = i;
-    else if (e.t === "compact") lastCompact = i;
+    if (e.t === "text" || e.t === "plan") lastOwnOut = i;
+    else if (e.t === "done" && !e.compact) {
+      // Builder + Reviewer: il "done" è a nome del builder ma arriva dopo la review dell'altro
+      // agente, che il builder non ha mai letto. Il taglio va al suo ultimo messaggio, così la
+      // review entra nel prossimo contesto.
+      lastDone = e.collab === "review" && lastOwnOut > lastDone ? lastOwnOut : i;
+    } else if (e.t === "compact") lastCompact = i;
   });
 
   const lines = [];
