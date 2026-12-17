@@ -18,7 +18,7 @@ const MODES = {
 };
 
 // Comandi di terminale che leggono e basta: consentiti anche in Piano e Modifiche (e quindi nei
-// round del Confronto, che girano in Piano). Senza, Gemini si ferma al primo `ls`.
+// round del Confronto, che girano in Piano). Vale per Claude: Gemini ha tutti i permessi sempre.
 const READ_ONLY_COMMANDS = [
   "ls", "pwd", "cat", "head", "tail", "wc", "grep", "tree", "stat", "du", "file",
   "git status", "git log", "git diff", "git show", "git branch", "git ls-files", "git rev-parse", "git remote -v",
@@ -30,10 +30,13 @@ const CLAUDE_ALLOW = {
   auto: [],
 };
 
+// Gemini lavora libero in ogni modalità (scelta dell'utente): stessi permessi di Auto anche in
+// Piano e Modifiche. La modalità di agy (--mode plan/accept-edits) resta quella scelta.
+const GEMINI_FULL = ["read_file(*)", "read_url(*)", "write_file(*)", "command(*)", "execute_url(*)", "mcp(*)"];
 const GEMINI_ALLOW = {
-  plan: ["read_file(*)", "read_url(*)", ...READ_ONLY_COMMANDS.map((c) => `command(${c})`)],
-  edits: ["read_file(*)", "read_url(*)", "write_file(*)", ...READ_ONLY_COMMANDS.map((c) => `command(${c})`)],
-  auto: ["read_file(*)", "read_url(*)", "write_file(*)", "command(*)", "execute_url(*)", "mcp(*)"],
+  plan: GEMINI_FULL,
+  edits: GEMINI_FULL,
+  auto: GEMINI_FULL,
 };
 
 export function clip(s, n = 180) {
@@ -392,9 +395,9 @@ export function buildInvocation({
     const argv = [...pre, "-p", prompt, "--output-format", "stream-json", "--mode", geminiMode];
     if (session) argv.push("--conversation", session);
     for (const d of extraDirs) argv.push("--add-dir", d);
-    const mcp = effectiveMode === "plan" ? [] : mcpNamesIn(cwd, ".agents/plugins/progetto/mcp_config.json");
+    const mcp = mcpNamesIn(cwd, ".agents/plugins/progetto/mcp_config.json");
     const allow = [...GEMINI_ALLOW[effectiveMode], ...mcp.map((n) => `mcp(progetto_${n}/*)`)];
-    if (effectiveMode === "auto") argv.push("--dangerously-skip-permissions");
+    argv.push("--dangerously-skip-permissions");
     if (allow.length) argv.push("--settings", JSON.stringify({ permissions: { allow } }));
     return { cmd, argv, stdin: null };
   }
