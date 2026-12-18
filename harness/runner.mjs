@@ -42,6 +42,7 @@ import {
   buildDiscussRound2Prompt,
   buildDiscussSynthesisPrompt,
   parseAgreement,
+  parseChange,
   parseUserQuestion,
   buildReviewerPrompt,
   buildFixPrompt,
@@ -993,23 +994,55 @@ async function runDiscussMode() {
   let lastCritiqueMap = {};
   let consensus = null;
   let lastRound = 1;
-  for (let round = 2; round <= maxDiscussRounds && survivors.length >= 2; round++) {
+  let roundLimit = maxDiscussRounds;
+  let challenge = false; // il round in corso è la sfida a un accordo arrivato subito
+  let challenged = false;
+  let caved = [];
+  const shuffle = (arr) => {
+    const a = [...arr];
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  };
+  for (let round = 2; round <= roundLimit && survivors.length >= 2; round++) {
+    // Lettere mescolate a ogni round: nessuno può riconoscere «la Risposta A» del giro prima.
+    const letters = {};
+    const prompts = {};
+    for (const ag of survivors) {
+      const others = shuffle(survivors.filter((a) => a !== ag && latestMap[a]));
+      letters[ag] = Object.fromEntries(others.map((a, i) => ["ABCDEFGH"[i] ?? String(i + 1), a]));
+      prompts[ag] = buildDiscussRound2Prompt(
+        originalPrompt,
+        ag,
+        latestMap[ag],
+        others.map((a) => ({ agent: a, text: latestMap[a] })),
+        AGENT_NAMES,
+        round,
+        { challenge }
+      );
+    }
     emit({
       t: "collab",
       mode: "discuss",
       phase: "round" + round,
       round,
       agents: survivors,
-      label: round === 2
-        ? `Confronto · Round ${round} (critica anonima)`
-        : `Confronto · Round ${round} (ancora in disaccordo: altro giro di critica)`,
+      letters,
+      ...(challenge ? { challenge: true } : {}),
+      label: challenge
+        ? `Confronto · Round ${round} (sfida: d'accordo subito, cercano cosa non regge)`
+        : round === 2
+          ? `Confronto · Round ${round} (critica anonima)`
+          : `Confronto · Round ${round} (ancora in disaccordo: altro giro di critica)`,
     });
     const results = await Promise.all(
       survivors.map((ag) =>
         runProviderTurn({
           agent: ag,
           mode: "plan",
-          prompt: buildDiscussRound2Prompt(originalPrompt, ag, latestMap[ag], latestMap, AGENT_NAMES, round),
+          prompt: prompts[ag],
           session: null,
           phase: "round" + round,
           suppressSession: true,
@@ -1028,20 +1061,38 @@ async function runDiscussMode() {
 
     const roundMap = {};
     const votes = [];
+    caved = [];
     for (const r of results) {
       totalTokens += r.tokens || 0;
       if (r.ok && r.text) {
         roundMap[r.agent] = r.text;
         latestMap[r.agent] = r.text;
-        votes.push(parseAgreement(r.text));
+        let vote = parseAgreement(r.text);
+        // Ha cambiato idea senza dire perché: è un cedimento, non un accordo.
+        const change = parseChange(r.text);
+        if (vote === true && change.changed === true && !change.reason) {
+          vote = false;
+          caved.push(r.agent);
+        }
+        votes.push(vote);
       }
     }
     if (!Object.keys(roundMap).length) break;
     lastCritiqueMap = roundMap;
     lastRound = round;
+    if (challenge) challenged = true;
+    challenge = false;
     // Senza la riga ACCORDO non sappiamo: non è un disaccordo dichiarato, quindi non forza un altro giro.
     consensus = votes.every((v) => v !== false);
-    if (consensus) break;
+    if (consensus) {
+      // D'accordo al primo giro di critica: un round di sfida prima di chiudere.
+      if (round === 2 && !challenged && votes.some((v) => v === true)) {
+        challenge = true;
+        roundLimit = Math.max(roundLimit, round + 1);
+        continue;
+      }
+      break;
+    }
   }
   const round2Map = lastCritiqueMap;
 
@@ -1055,7 +1106,9 @@ async function runDiscussMode() {
   const outcome = lastRound < 2
     ? ""
     : consensus
-      ? ` (d'accordo dopo ${lastRound} round)`
+      ? challenged
+        ? ` (d'accordo anche dopo la sfida, ${lastRound} round)`
+        : ` (d'accordo dopo ${lastRound} round)`
       : ` (ancora in disaccordo dopo ${lastRound} round)`;
   emit({
     t: "collab",
@@ -1069,6 +1122,8 @@ async function runDiscussMode() {
   const synthPrompt = buildDiscussSynthesisPrompt(originalPrompt, round1Map, round2Map, AGENT_NAMES, {
     consensus: lastRound < 2 ? null : consensus,
     rounds: lastRound,
+    challenged,
+    caved,
   });
   const synthRes = await runWithAutoSwap({
     initialAgent: synthAgent,

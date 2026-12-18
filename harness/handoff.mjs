@@ -384,23 +384,45 @@ export function buildDiscussRound2Prompt(
   ownAnswer,
   otherAnswers,
   agentNames = DEFAULT_AGENT_NAMES,
-  round = 2
+  round = 2,
+  { challenge = false } = {}
 ) {
+  // L'ordine delle risposte altrui è quello ricevuto: il runner lo mescola a ogni round.
   const others = normalizeEntries(otherAnswers).filter(([a, text]) => a !== ownAgent && String(text ?? "").trim());
 
+  const intro = challenge
+    ? [
+        `Partecipi al Round ${round} (sfida al consenso) di un confronto tra più agenti AI.`,
+        "Lavora in sola lettura.",
+        "",
+        "Nel round precedente vi siete trovati tutti d'accordo subito. Un accordo così rapido va messo alla prova:",
+        "prima di confermarlo, cerca cosa lo farebbe crollare.",
+        "Qui sotto trovi la tua ultima risposta e quelle degli altri partecipanti, anonime (Risposta A, B…). Rispondi in italiano con:",
+        "1. Cosa rompe la soluzione condivisa: lo scenario, il vincolo o il dato che la farebbe fallire.",
+        "2. Cosa avete mancato tutti: un rischio o un'alternativa seria che nessuna risposta (nemmeno la tua) ha considerato.",
+        "3. Verdetto: l'accordo regge? Se sì, perché; se no, cosa cambi.",
+        "Regola: non confermare per cortesia. Se non trovi un punto debole reale, dillo e conferma.",
+      ]
+    : [
+        `Partecipi al Round ${round} (critica anonima) di un confronto tra più agenti AI.`,
+        "Lavora in sola lettura.",
+        "",
+        "Qui sotto trovi la tua ultima risposta e quelle degli altri partecipanti, anonime (Risposta A, B…).",
+        "Giudica gli argomenti, non chi li ha scritti. Rispondi in italiano con:",
+        "1. Critica: per ogni risposta (citala per lettera) punti ciechi, assunzioni sbagliate, rischi mancanti.",
+        "2. Classifica: ordina le risposte altrui dalla più solida alla meno solida, con un motivo ciascuna.",
+        "3. Cosa avete mancato tutti: un rischio o un'alternativa che nessuna risposta (nemmeno la tua) ha considerato.",
+        "4. Posizione aggiornata: cosa tieni, cosa cambi della tua proposta e perché.",
+        "Regola: NIENTE convenevoli e NIENTE conferme generiche. Vai dritto ai nodi critici.",
+      ];
+
   const parts = [
-    `Partecipi al Round ${round} (critica anonima) di un confronto tra più agenti AI.`,
-    "Lavora in sola lettura.",
+    ...intro,
     "",
-    "Qui sotto trovi la tua ultima risposta e quelle degli altri partecipanti, anonime (Risposta A, B…).",
-    "Giudica gli argomenti, non chi li ha scritti. Rispondi in italiano con:",
-    "1. Critica: per ogni risposta (citala per lettera) punti ciechi, assunzioni sbagliate, rischi mancanti.",
-    "2. Classifica: ordina le risposte altrui dalla più solida alla meno solida, con un motivo ciascuna.",
-    "3. Posizione aggiornata: cosa tieni, cosa cambi della tua proposta e perché. Se gli altri ti hanno convinto, dillo.",
-    "Regola: NIENTE convenevoli e NIENTE conferme generiche. Vai dritto ai nodi critici.",
-    "",
-    "Chiudi con due righe esatte, in quest'ordine:",
+    "Chiudi con queste righe esatte, in quest'ordine:",
     "`POSIZIONE: <la tua scelta principale aggiornata, in una frase>`",
+    "`CAMBIATO: NO` se la tua posizione è la stessa del round prima, altrimenti `CAMBIATO: SI — <l'argomento o il fatto preciso che ti ha convinto>`. Cambiare idea senza un motivo preciso non conta come accordo.",
+    "Solo se resti in disaccordo: `PROVA: <cosa dimostrerebbe chi ha ragione: un test, una misura, un dato>`.",
     "`ACCORDO: SI` se sulle decisioni principali ora coincidi nella sostanza con gli altri, altrimenti `ACCORDO: NO`.",
     "",
     "## Richiesta originale",
@@ -428,7 +450,7 @@ export function buildDiscussSynthesisPrompt(
   round1Map,
   round2Map,
   agentNames = DEFAULT_AGENT_NAMES,
-  { consensus = null, rounds = 2 } = {}
+  { consensus = null, rounds = 2, challenged = false, caved = [] } = {}
 ) {
   const names = { ...DEFAULT_AGENT_NAMES, ...(agentNames ?? {}) };
   const r1 = normalizeEntries(round1Map).filter(([, t]) => String(t ?? "").trim());
@@ -438,7 +460,8 @@ export function buildDiscussSynthesisPrompt(
     "Sei incaricato della SINTESI FINALE di questo confronto multi-agente.",
     "Produci in italiano un piano finale chiaro, coerente e subito eseguibile che:",
     "1. Riassuma i punti di consenso emersi.",
-    "2. Risolva esplicitamente ogni disaccordo motivando la scelta adottata.",
+    "2. Risolva esplicitamente ogni disaccordo motivando la scelta adottata. Per ogni disaccordo che resta, scrivi",
+    "   cosa dimostrerebbe chi ha ragione (un test, una misura, un dato) e il modo più rapido per verificarlo.",
     "3. Elenchi i passi operativi concreti, i rischi mitigati e i criteri di verifica.",
     "Sii conciso e azionabile.",
     "",
@@ -458,6 +481,10 @@ export function buildDiscussSynthesisPrompt(
       : consensus === false
         ? `Esito dei giri: dopo ${rounds} round gli agenti sono ancora in disaccordo.`
         : "",
+    challenged ? "Prima della sintesi l'accordo è stato messo alla prova con un round di sfida: dai peso ai punti deboli emersi lì." : "",
+    caved.length
+      ? `Attenzione: ${caved.map((a) => agentLabel(a, names)).join(", ")} ha dichiarato accordo cambiando posizione senza un motivo preciso. Non considerarlo un vero accordo.`
+      : "",
     "",
     "## Richiesta originale",
     String(request ?? "").trim(),
@@ -484,6 +511,15 @@ export function parseAgreement(text) {
   const all = [...String(text ?? "").matchAll(/ACCORDO\s*\**\s*[:：]\s*\**\s*(S[IÌ]|NO)(?![A-Za-z])/gi)];
   if (!all.length) return null;
   return !/^NO$/i.test(all[all.length - 1][1]);
+}
+
+/** `CAMBIATO: SI — motivo | NO` (ultima riga): { changed: true|false|null, reason }. */
+export function parseChange(text) {
+  const all = [...String(text ?? "").matchAll(/CAMBIATO\s*\**\s*[:：]\s*\**\s*(S[IÌ]|NO)(?![A-Za-z])[^\S\n]*\**[^\S\n]*(?:[—–:,-][^\S\n]*)?([^\n]*)/gi)];
+  if (!all.length) return { changed: null, reason: "" };
+  const last = all[all.length - 1];
+  const reason = last[2].replace(/\*+/g, "").replace(/`/g, "").trim();
+  return { changed: !/^NO$/i.test(last[1]), reason: /^<.*>$/.test(reason) ? "" : reason };
 }
 
 /** Blocco «DOMANDA PER L'UTENTE» in fondo alla sintesi → { question, options: [{ text, by }] } o null. */
