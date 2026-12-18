@@ -41,6 +41,8 @@ import {
   buildDiscussRound1Prompt,
   buildDiscussRound2Prompt,
   buildDiscussSynthesisPrompt,
+  parseAgreement,
+  parseUserQuestion,
   buildReviewerPrompt,
   buildFixPrompt,
 } from "./handoff.mjs";
@@ -98,6 +100,8 @@ const collab = isCompact ? "single" : (args.collab ?? "single").toLowerCase();
 const autoSwap = boolFlag(args["auto-swap"], false);
 const waitReset = boolFlag(args["wait-reset"], false);
 const maxReviewRounds = Math.max(1, Number(args["max-review-rounds"] || 2) || 2);
+// Confronto: round 1 + round di critica finché non sono d'accordo, al massimo questo numero in tutto.
+const maxDiscussRounds = Math.min(5, Math.max(2, Number(args["max-discuss-rounds"] || 3) || 3));
 const addDirs = (args["add-dir"] ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
 const images = (args.images ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
 
@@ -984,25 +988,30 @@ async function runDiscussMode() {
     return 0;
   }
 
-  // --- Round 2: critica incrociata parallela ---
-  const round2Map = {};
-  if (survivors.length >= 2) {
+  // --- Round 2+: critica anonima, finché sono d'accordo o fino a maxDiscussRounds ---
+  const latestMap = { ...round1Map };
+  let lastCritiqueMap = {};
+  let consensus = null;
+  let lastRound = 1;
+  for (let round = 2; round <= maxDiscussRounds && survivors.length >= 2; round++) {
     emit({
       t: "collab",
       mode: "discuss",
-      phase: "round2",
-      round: 2,
+      phase: "round" + round,
+      round,
       agents: survivors,
-      label: "Confronto · Round 2 (critica incrociata)",
+      label: round === 2
+        ? `Confronto · Round ${round} (critica anonima)`
+        : `Confronto · Round ${round} (ancora in disaccordo: altro giro di critica)`,
     });
-    const r2Results = await Promise.all(
+    const results = await Promise.all(
       survivors.map((ag) =>
         runProviderTurn({
           agent: ag,
           mode: "plan",
-          prompt: buildDiscussRound2Prompt(originalPrompt, ag, round1Map[ag], round1Map, AGENT_NAMES),
+          prompt: buildDiscussRound2Prompt(originalPrompt, ag, latestMap[ag], latestMap, AGENT_NAMES, round),
           session: null,
-          phase: "round2",
+          phase: "round" + round,
           suppressSession: true,
           isLiveOwner: false,
           onLiveUpdate: onParallelLive,
@@ -1017,11 +1026,24 @@ async function runDiscussMode() {
       return 0;
     }
 
-    for (const r of r2Results) {
+    const roundMap = {};
+    const votes = [];
+    for (const r of results) {
       totalTokens += r.tokens || 0;
-      if (r.ok && r.text) round2Map[r.agent] = r.text;
+      if (r.ok && r.text) {
+        roundMap[r.agent] = r.text;
+        latestMap[r.agent] = r.text;
+        votes.push(parseAgreement(r.text));
+      }
     }
+    if (!Object.keys(roundMap).length) break;
+    lastCritiqueMap = roundMap;
+    lastRound = round;
+    // Senza la riga ACCORDO non sappiamo: non è un disaccordo dichiarato, quindi non forza un altro giro.
+    consensus = votes.every((v) => v !== false);
+    if (consensus) break;
   }
+  const round2Map = lastCritiqueMap;
 
   // --- Round 3: sintesi finale ---
   const qNow = readQuota(quotaPath);
@@ -1030,16 +1052,24 @@ async function runDiscussMode() {
       ? requestedAgent
       : pickAgent(qNow, { allowed: survivors, fallbackOrder }).agent || survivors[0];
 
+  const outcome = lastRound < 2
+    ? ""
+    : consensus
+      ? ` (d'accordo dopo ${lastRound} round)`
+      : ` (ancora in disaccordo dopo ${lastRound} round)`;
   emit({
     t: "collab",
     mode: "discuss",
     phase: "synthesis",
-    round: 3,
+    round: lastRound + 1,
     agents: [synthAgent],
-    label: "Confronto · Sintesi finale",
+    label: `Confronto · Sintesi finale${outcome}`,
   });
 
-  const synthPrompt = buildDiscussSynthesisPrompt(originalPrompt, round1Map, round2Map, AGENT_NAMES);
+  const synthPrompt = buildDiscussSynthesisPrompt(originalPrompt, round1Map, round2Map, AGENT_NAMES, {
+    consensus: lastRound < 2 ? null : consensus,
+    rounds: lastRound,
+  });
   const synthRes = await runWithAutoSwap({
     initialAgent: synthAgent,
     allowedAgents: allowed,
@@ -1055,6 +1085,10 @@ async function runDiscussMode() {
   });
   totalTokens += synthRes.tokens || 0;
 
+  // Scelta che spetta all'utente: la chat la mostra come card con le opzioni.
+  const question = synthRes.ok ? parseUserQuestion(synthRes.text) : null;
+  if (question) emit({ t: "question", question: question.question, options: question.options }, synthRes.agent);
+
   updateLedger({ dir, cwd, events: readEvents(), agentNames: AGENT_NAMES });
   const secs = Math.round((Date.now() - started) / 1000);
   emit(
@@ -1062,6 +1096,7 @@ async function runDiscussMode() {
       t: "done",
       secs,
       ok: Boolean(synthRes.ok),
+      ...(question ? { question: true } : {}),
       ...(totalTokens ? { tokens: totalTokens } : {}),
       ...(synthRes.stopped ? { stopped: true } : {}),
     },

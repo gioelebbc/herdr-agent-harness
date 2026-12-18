@@ -35,7 +35,7 @@ const AGENTS = {
 };
 const COLLAB_MODES = [
   { key: "single", name: "Singolo", short: "Singolo", hint: "Un agente (con auto-swap se attivo)" },
-  { key: "discuss", name: "Confronto", short: "Confronto", hint: "Più agenti ragionano insieme (2 round + sintesi)" },
+  { key: "discuss", name: "Confronto", short: "Confronto", hint: "Critica anonima fino al consenso; se non concordano, scegli tu" },
   { key: "review", name: "Builder + Reviewer", short: "Builder+Review", hint: "Uno implementa, un altro fa review del diff" },
 ];
 // Effort dei modelli (nomi delle CLI → etichette).
@@ -44,6 +44,12 @@ const shortDateTime = (ms) => {
   const d = new Date(ms);
   const p2 = (n) => String(n).padStart(2, "0");
   return `${d.getDate()}/${d.getMonth() + 1} alle ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+};
+// Il blocco «DOMANDA PER L'UTENTE» della sintesi (lo mostra la card).
+const withoutQuestionBlock = (text) => {
+  const src = String(text ?? "");
+  const idx = src.search(/^[#>*\s]*DOMANDA PER L['’]UTENTE\b/im);
+  return idx < 0 ? src : src.slice(0, idx).trimEnd();
 };
 const MODEL_CATALOG_TTL = 24 * 60 * 60 * 1000; // l'elenco dei modelli si aggiorna una volta al giorno
 const MODES = [
@@ -418,13 +424,13 @@ export default class AgentChat extends View {
     const plan = last.slice(0, last.indexOf(done) + 50).find((e) => e.t === "plan" && e.at >= (this.runningSince ?? 0) - 1000);
     const text = last.find((e) => e.t === "text");
     const error = last.find((e) => e.t === "error" && e.at >= (this.runningSince ?? 0) - 1000);
-    const blocked = Boolean(plan) || !done.ok || Boolean(done.reviewPending);
+    const blocked = Boolean(plan) || !done.ok || Boolean(done.reviewPending) || Boolean(done.question);
     playSound(blocked ? "blocked" : "done");
     if (!this.viewing()) {
       notify({
-        title: done.stopped ? `${who} interrotto · ${baseName(this.wt ? this.wt.main : this.folder)}` : !done.ok ? `${who}: errore · ${baseName(this.wt ? this.wt.main : this.folder)}` : plan ? `${who} ha un piano da approvare · ${baseName(this.wt ? this.wt.main : this.folder)}` : done.reviewPending ? `${who}: restano correzioni della review · ${baseName(this.wt ? this.wt.main : this.folder)}` : `${who} ha finito · ${baseName(this.wt ? this.wt.main : this.folder)}`,
-        body: ((error && !done.ok ? error.text : text?.text) ?? "").replace(/[#*`>]/g, "").split("\n").find((l) => l.trim())?.slice(0, 140) ?? "",
-        level: !done.ok ? "error" : plan || done.reviewPending ? "warning" : "success",
+        title: done.stopped ? `${who} interrotto · ${baseName(this.wt ? this.wt.main : this.folder)}` : !done.ok ? `${who}: errore · ${baseName(this.wt ? this.wt.main : this.folder)}` : plan ? `${who} ha un piano da approvare · ${baseName(this.wt ? this.wt.main : this.folder)}` : done.reviewPending ? `${who}: restano correzioni della review · ${baseName(this.wt ? this.wt.main : this.folder)}` : done.question ? `Confronto: serve una tua scelta · ${baseName(this.wt ? this.wt.main : this.folder)}` : `${who} ha finito · ${baseName(this.wt ? this.wt.main : this.folder)}`,
+        body: ((done.question ? last.find((x) => x.t === "question")?.question : null) ?? (error && !done.ok ? error.text : text?.text) ?? "").replace(/[#*`>]/g, "").split("\n").find((l) => l.trim())?.slice(0, 140) ?? "",
+        level: !done.ok ? "error" : plan || done.reviewPending || done.question ? "warning" : "success",
         timeout: 12000,
         action: this.myPane ? { name: "pane.focus", args: { pane: this.myPane } } : undefined,
       });
@@ -513,6 +519,14 @@ export default class AgentChat extends View {
     let reviewer = this.reviewRoles?.reviewer;
     if (!pool.includes(reviewer) || reviewer === builder) reviewer = pool.find((a) => a !== builder) ?? null;
     return { builder, reviewer };
+  }
+
+  // Scelta di un'opzione dalla card: la risposta va, da sola, all'agente che ha fatto la sintesi.
+  answerQuestion(q, k, cx) {
+    const o = q.options?.[k];
+    if (!o || this.running) return;
+    const text = `Scelgo l'opzione ${k + 1}: ${o.text}. Prosegui su questa base.`;
+    this.send(cx, { text, images: [], agent: AGENTS[q.agent] ? q.agent : this.agent, collab: "single" });
   }
 
   // ---- Coda dei messaggi ----
@@ -761,9 +775,9 @@ export default class AgentChat extends View {
     this.openMenu = null;
     if (!queued) this.attachments = [];
     const allowed = this.allowed();
-    const agent = this.agent;
+    const agent = queued?.agent ?? this.agent;
     const mode = this.mode;
-    const collabMode = allowed.length >= 2 && this.collabMode ? this.collabMode : "single";
+    const collabMode = queued?.collab ?? (allowed.length >= 2 && this.collabMode ? this.collabMode : "single");
     const collabAgents = collabMode !== "single" ? this.activeCollabAgents() : [];
     const role = this.roles.find((r) => r.key === this.role) ?? null;
     const modelSpecs = this.modelSpecs();
@@ -938,7 +952,7 @@ export default class AgentChat extends View {
     if (e.t === "text") {
       return v_flex().id("m" + i).gap(4).pr(30)
         .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim).child(AGENTS[e.agent]?.icon() ?? div()).child(who))
-        .child(div().text_size(13).text_color(t.foreground).child(this.md("t" + i, e.text)))
+        .child(div().text_size(13).text_color(t.foreground).child(this.md("t" + i, e.stripQuestion ? withoutQuestionBlock(e.text) : e.text)))
         .child(h_flex().gap(6)
           .child(this.smallButton("cp" + i, t, "Copia per Teams", (cx) => this.copyRich(e.text, cx)))
           .when(Boolean(e.last), (el) => el.child(this.smallButton("sp" + i, t, "Salva come piano", (cx) => this.savePlan(e.text, cx)))));
@@ -1014,6 +1028,24 @@ export default class AgentChat extends View {
             [e.reason, waitUntil ? `cooldown fino alle ${waitUntil}` : null].filter(Boolean).join(" · "),
           ),
         ));
+    }
+    if (e.t === "question") {
+      const to = AGENTS[e.agent]?.name ?? e.agent;
+      const options = Array.isArray(e.options) ? e.options : [];
+      const canAnswer = !e.answered && !this.running;
+      return v_flex().id("m" + i).gap(8).p(12).rounded(10).border_1().border_color(e.answered ? t.border : (t.working ?? t.accent)).bg(t.surface)
+        .child(div().text_size(11).text_color(t.dim).child(e.answered ? "Domanda degli agenti · hai già risposto" : "Gli agenti non hanno deciso: scegli tu"))
+        .child(div().text_size(13).text_color(t.foreground).child(e.question ?? ""))
+        .child(v_flex().gap(5).children(options.map((o, k) => h_flex().id(`qo${i}-${k}`).gap(8).px(10).py(6).items_center().rounded(7)
+          .border_1().border_color(t.border).bg(t.raised)
+          .when(canAnswer, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.answerQuestion(e, k, cx); cx.notify(); }))
+          .child(div().flex_none().text_size(11).text_color(t.accent).child(String(k + 1)))
+          .child(div().flex_1().min_w(0).text_size(12.5).text_color(e.answered ? t.dim : t.foreground).child(o.text ?? ""))
+          .when(Boolean(o.by), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(o.by))))))
+        .when(!e.answered, (el) => el.child(h_flex().gap(8).items_center()
+          .child(this.smallButton("qa" + i, t, "Rispondo io", (cx) => { this.input.set_value(`Sulla domanda «${e.question}»: `); this.input.focus(); cx.notify(); }))
+          .child(div().text_size(10.5).text_color(t.dim).child(`Con un'opzione risponde ${to} da solo e prosegue`))));
     }
     if (e.t === "collab") {
       const fallbackLabel = [
@@ -1783,10 +1815,16 @@ function run(argv) {
         const prev = shown[shown.length - 1];
         if (prev?.t === "tools") prev.list.push(e);
         else shown.push({ t: "tools", agent: e.agent, list: [e] });
-      } else if (["user", "text", "plan", "compact", "error", "done", "resumed", "handoff", "collab", "shell"].includes(e.t)) {
+      } else if (["user", "text", "plan", "compact", "error", "done", "resumed", "handoff", "collab", "shell", "question"].includes(e.t)) {
         if (e.t === "done" && !e.compact) for (let k = shown.length - 1; k >= 0 && shown[k].t !== "user"; k--) if (shown[k].t === "text") { shown[k] = { ...shown[k], last: true }; break; }
+        // La domanda finale del Confronto diventa una card: dal testo della sintesi tolgo il blocco.
+        if (e.t === "question") for (let k = shown.length - 1; k >= 0 && shown[k].t !== "user"; k--) if (shown[k].t === "text") { shown[k] = { ...shown[k], stripQuestion: true }; break; }
         shown.push(e);
       }
+    }
+    for (let k = shown.length - 1, answered = false; k >= 0; k--) {
+      if (shown[k].t === "user") answered = true;
+      else if (shown[k].t === "question") shown[k] = { ...shown[k], answered };
     }
     const items = shown.map((e, i) => this.message(e, i, t)).filter(Boolean);
     if (this.running) {

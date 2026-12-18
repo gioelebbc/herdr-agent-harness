@@ -362,6 +362,7 @@ export function buildDiscussRound1Prompt(request, state = "") {
     "2. Rischi principali e casi limite.",
     "3. Trade-off rispetto alle alternative plausibili.",
     "Sii diretto e pragmatico: niente preamboli inutili.",
+    "Chiudi con una riga esatta: `POSIZIONE: <la tua scelta principale in una frase>`.",
   ];
   if (state && String(state).trim()) {
     parts.push("", "## Contesto condiviso corrente", clipText(state, 5000));
@@ -370,54 +371,64 @@ export function buildDiscussRound1Prompt(request, state = "") {
   return parts.join("\n");
 }
 
+const LETTERS = "ABCDEFGH";
+
 /**
- * Round 2 di Confronto: critica incrociata mirata sulle risposte degli altri agenti.
+ * Round 2+ di Confronto: critica anonima. Le risposte degli altri arrivano come «Risposta A, B…»
+ * senza nome, così si giudicano gli argomenti e non chi li ha scritti. Ognuno aggiorna la propria
+ * posizione e dichiara se ora è d'accordo con gli altri (ACCORDO: SI/NO).
  */
 export function buildDiscussRound2Prompt(
   request,
   ownAgent,
   ownAnswer,
   otherAnswers,
-  agentNames = DEFAULT_AGENT_NAMES
+  agentNames = DEFAULT_AGENT_NAMES,
+  round = 2
 ) {
-  const names = { ...DEFAULT_AGENT_NAMES, ...(agentNames ?? {}) };
-  const ownName = agentLabel(ownAgent, names);
   const others = normalizeEntries(otherAnswers).filter(([a, text]) => a !== ownAgent && String(text ?? "").trim());
 
   const parts = [
-    `Sei ${ownName} e partecipi al Round 2 (critica incrociata) del confronto.`,
+    `Partecipi al Round ${round} (critica anonima) di un confronto tra più agenti AI.`,
     "Lavora in sola lettura.",
     "",
-    "Leggi le risposte degli altri agenti al Round 1 e concentrati SOLO su:",
-    "1. Punti ciechi, assunzioni sbagliate o rischi mancanti nelle proposte altrui (o nella tua, se riconsideri qualcosa).",
-    "2. Disaccordi sostanziali con motivazione tecnica.",
-    "3. Miglioramenti concreti da integrare nel piano finale.",
-    "Regola: NIENTE convenevoli e NIENTE conferme generiche di ciò su cui siete già d'accordo. Vai dritto ai nodi critici.",
+    "Qui sotto trovi la tua ultima risposta e quelle degli altri partecipanti, anonime (Risposta A, B…).",
+    "Giudica gli argomenti, non chi li ha scritti. Rispondi in italiano con:",
+    "1. Critica: per ogni risposta (citala per lettera) punti ciechi, assunzioni sbagliate, rischi mancanti.",
+    "2. Classifica: ordina le risposte altrui dalla più solida alla meno solida, con un motivo ciascuna.",
+    "3. Posizione aggiornata: cosa tieni, cosa cambi della tua proposta e perché. Se gli altri ti hanno convinto, dillo.",
+    "Regola: NIENTE convenevoli e NIENTE conferme generiche. Vai dritto ai nodi critici.",
+    "",
+    "Chiudi con due righe esatte, in quest'ordine:",
+    "`POSIZIONE: <la tua scelta principale aggiornata, in una frase>`",
+    "`ACCORDO: SI` se sulle decisioni principali ora coincidi nella sostanza con gli altri, altrimenti `ACCORDO: NO`.",
     "",
     "## Richiesta originale",
     String(request ?? "").trim(),
     "",
-    `## La tua risposta al Round 1 (${ownName})`,
+    "## La tua ultima risposta",
     clipText(ownAnswer, 4000),
     "",
-    "## Risposte degli altri agenti al Round 1",
+    "## Risposte degli altri partecipanti (anonime)",
   ];
 
-  for (const [peer, text] of others) {
-    parts.push(`### ${agentLabel(peer, names)}\n${clipText(text, 4000)}`);
-  }
+  others.forEach(([, text], i) => {
+    parts.push(`### Risposta ${LETTERS[i] ?? i + 1}\n${clipText(text, 4000)}`);
+  });
 
   return parts.join("\n\n");
 }
 
 /**
- * Round 3 di Confronto: sintesi finale azionabile che unisce consenso e risolve i disaccordi.
+ * Sintesi finale di Confronto: unisce il consenso e, se resta una scelta che spetta all'utente,
+ * chiude con il blocco «DOMANDA PER L'UTENTE» (la chat lo mostra come card con le opzioni).
  */
 export function buildDiscussSynthesisPrompt(
   request,
   round1Map,
   round2Map,
-  agentNames = DEFAULT_AGENT_NAMES
+  agentNames = DEFAULT_AGENT_NAMES,
+  { consensus = null, rounds = 2 } = {}
 ) {
   const names = { ...DEFAULT_AGENT_NAMES, ...(agentNames ?? {}) };
   const r1 = normalizeEntries(round1Map).filter(([, t]) => String(t ?? "").trim());
@@ -431,6 +442,23 @@ export function buildDiscussSynthesisPrompt(
     "3. Elenchi i passi operativi concreti, i rischi mitigati e i criteri di verifica.",
     "Sii conciso e azionabile.",
     "",
+    "Se resta un disaccordo che cambia il risultato, o una scelta che dipende da preferenze o vincoli che",
+    "solo l'utente conosce, NON decidere a caso: chiudi la risposta con questo blocco, esattamente così",
+    "(da 2 a 4 opzioni, una riga ciascuna):",
+    "",
+    "DOMANDA PER L'UTENTE",
+    "Domanda: <la domanda, in una frase>",
+    "1. <opzione> — <chi la sostiene>",
+    "2. <opzione> — <chi la sostiene>",
+    "",
+    "Se invece la scelta è chiara, non aggiungere il blocco.",
+    "",
+    consensus === true
+      ? `Esito dei giri: gli agenti hanno dichiarato di essere d'accordo dopo ${rounds} round.`
+      : consensus === false
+        ? `Esito dei giri: dopo ${rounds} round gli agenti sono ancora in disaccordo.`
+        : "",
+    "",
     "## Richiesta originale",
     String(request ?? "").trim(),
     "",
@@ -442,13 +470,41 @@ export function buildDiscussSynthesisPrompt(
   }
 
   if (r2.length) {
-    parts.push("", "## Round 2 — Critiche incrociate");
+    parts.push("", "## Ultimo round — Critiche e posizioni aggiornate");
     for (const [agent, text] of r2) {
       parts.push(`### ${agentLabel(agent, names)}\n${clipText(text, 3000)}`);
     }
   }
 
   return parts.join("\n\n");
+}
+
+/** `ACCORDO: SI|NO` nell'ultima riga che lo contiene: true, false o null se manca. */
+export function parseAgreement(text) {
+  const all = [...String(text ?? "").matchAll(/ACCORDO\s*\**\s*[:：]\s*\**\s*(S[IÌ]|NO)(?![A-Za-z])/gi)];
+  if (!all.length) return null;
+  return !/^NO$/i.test(all[all.length - 1][1]);
+}
+
+/** Blocco «DOMANDA PER L'UTENTE» in fondo alla sintesi → { question, options: [{ text, by }] } o null. */
+export function parseUserQuestion(text) {
+  const src = String(text ?? "");
+  const idx = src.search(/^[#>*\s]*DOMANDA PER L['’]UTENTE\b/im);
+  if (idx < 0) return null;
+  const lines = src.slice(idx).split("\n").slice(1).map((l) => l.trim()).filter(Boolean);
+  let question = "";
+  const options = [];
+  for (const l of lines) {
+    const q = l.match(/^\**\s*Domanda\s*\**\s*[:：]\s*\**\s*(.+?)\s*$/i);
+    if (q && !question) { question = q[1].replace(/\*+$/, "").trim(); continue; }
+    const o = l.match(/^(?:\d+[.)]|[-*])\s+(.+)$/);
+    if (!o) continue;
+    const [opt, by] = o[1].split(/\s+[—–]\s+|\s+-\s+(?=[^-]*$)/);
+    options.push({ text: opt.replace(/\*\*/g, "").trim(), by: (by ?? "").replace(/\*\*/g, "").trim() });
+    if (options.length >= 4) break;
+  }
+  if (!question || options.length < 2) return null;
+  return { question, options };
 }
 
 /**

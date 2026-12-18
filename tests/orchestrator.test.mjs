@@ -174,8 +174,11 @@ test("handoff: prompt builders produce structured Italian prompts", () => {
     assert.match(r2, /Propongo Redis\./);
     assert.match(r2, /Propongo SQLite\./);
     assert.match(r2, /Propongo file JSON\./);
-    assert.match(r2, /Codex/);
-    assert.match(r2, /Gemini/);
+    // Critica anonima: le risposte altrui arrivano come «Risposta A/B», senza nome.
+    assert.match(r2, /Risposta A/);
+    assert.match(r2, /Risposta B/);
+    assert.doesNotMatch(r2, /Codex|Gemini/);
+    assert.match(r2, /ACCORDO: SI/);
 
     const synth = buildDiscussSynthesisPrompt(
       "Ridisegna la cache",
