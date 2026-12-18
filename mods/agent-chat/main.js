@@ -497,6 +497,12 @@ export default class AgentChat extends View {
     return spec.effort ? `${name} · ${EFFORT_NAMES[spec.effort] ?? spec.effort}` : name;
   }
 
+  // Etichetta dei menu: dice sempre quale modello, anche quando è quello della CLI.
+  triggerLabel(agent) {
+    if (agent === "auto") return "Auto";
+    return this.models[agent]?.model ? this.modelLabel(agent) : `${AGENTS[agent]?.name ?? agent} · predefinito`;
+  }
+
   // Per il runner (--models): solo gli agenti con un modello scelto.
   modelSpecs() {
     const out = {};
@@ -1554,7 +1560,7 @@ function run(argv) {
     const open = this.openMenu === "agent";
     const isAuto = this.agent === "auto";
     const activeAgent = AGENTS[this.agent];
-    const label = isAuto ? "Auto" : this.modelLabel(this.agent ?? "claude");
+    const label = isAuto ? "Auto" : this.triggerLabel(this.agent ?? "claude");
     const icon = isAuto ? autoIcon(t.accent) : (activeAgent?.icon() ?? null);
     const trigger = this.dropdownTrigger("dd-agent", t, {
       label,
@@ -1676,11 +1682,42 @@ function run(argv) {
       .child(div().text_size(10.5).text_color(t.dim).pl(4).child("fino a 2 giri di review"));
   }
 
+  // Confronto: chi partecipa, ognuno col suo modello, e come funziona.
+  discussRow(t) {
+    const agents = this.activeCollabAgents();
+    const parts = [div().text_size(10.5).text_color(t.dim).child("Confronto tra")];
+    agents.forEach((a, i) => {
+      if (i > 0) parts.push(div().text_size(10.5).text_color(t.dim).child("e"));
+      parts.push(this.discussModelDropdown(a, t, agents));
+    });
+    return h_flex().gap(6).items_center().flex_wrap().children(parts).child(div().text_size(10.5).text_color(t.dim).pl(4)
+      .child("critica anonima fino al consenso (max 3 round) · se non concordano, scegli tu"));
+  }
+
+  discussModelDropdown(agent, t, agents) {
+    const key = "dm-" + agent;
+    const open = this.openMenu === key;
+    const trigger = this.dropdownTrigger("dd-" + key, t, {
+      label: this.triggerLabel(agent),
+      icon: AGENTS[agent]?.icon() ?? null,
+      open,
+      enabled: !this.running,
+      onToggle: (cx) => { this.expandedAgent = agent; this.toggleMenu(key, cx); },
+    });
+    const rows = this.modelMenuRows(key, t, {
+      selected: agent,
+      exclude: Object.keys(AGENTS).filter((k) => k !== agent),
+      onAgent: () => { this.expandedAgent = agent; },
+    });
+    return Popup.new("pop-" + key, trigger).anchor("bottom_left")
+      .when(open, (el) => el.content(this.dropdownPanel("menu-" + key, t, 300, rows)));
+  }
+
   reviewRoleDropdown(role, t, current, other) {
     const key = "rr-" + role;
     const open = this.openMenu === key;
     const trigger = this.dropdownTrigger("dd-" + key, t, {
-      label: this.modelLabel(current),
+      label: this.triggerLabel(current),
       icon: AGENTS[current]?.icon() ?? null,
       open,
       enabled: !this.running,
@@ -1941,6 +1978,7 @@ function run(argv) {
             ? this.pill("stop", t, "Stop (Esc)", true, t.blocked, (cx) => this.stop(cx))
             : this.pill("send", t, isShellDraft ? "Esegui ↵" : "Invia ↵", true, isShellDraft ? (t.ansi6 ?? t.accent) : t.accent, (cx) => this.send(cx))))
         .when(this.collabMode === "review" && allowed.length >= 2, (el) => el.child(this.reviewRolesRow(t)))
+        .when(this.collabMode === "discuss" && allowed.length >= 2, (el) => el.child(this.discussRow(t)))
         .child(this.statusRow(t)));
   }
 
