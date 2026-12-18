@@ -68,6 +68,7 @@ Gemini, tre modi:
 - **Account Google** (gratuito, Google AI Pro o Ultra): fai una volta `agy login` e lascia `"run": ["agy"]`. Il modello e la quota sono quelli del tuo piano.
 - **Vertex AI** con un tuo progetto Google Cloud: vedi `examples/bin/agy-vertex.example` e metti `"run": ["agy-vertex"]`.
 - Per scegliere un modello preciso: `"run": ["agy", "--model", "<modello>"]` (`agy models` li elenca).
+- Modello ed effort si scelgono anche dalla chat, per ogni agente: menu in basso a sinistra, apri il provider e scegli. In Builder + Reviewer scegli chi implementa e chi rivede (due agenti diversi). L'elenco dei modelli lo legge `harness/models.mjs` da `agy models` e `codex debug models` e si aggiorna una volta al giorno.
 
 Per codice di clienti o aziendale controlla i termini di Google sull'uso dei dati del tipo di account che usi: un account personale non ha le stesse garanzie di Vertex.
 

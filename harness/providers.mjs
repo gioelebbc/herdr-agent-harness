@@ -341,6 +341,14 @@ function mcpNamesIn(cwd, relPath) {
   }
 }
 
+// Modello ed effort scelti nella chat: solo nomi semplici (lettere, cifre, . _ -), niente altro.
+export const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max", "ultra"];
+export function cleanModelSpec(spec) {
+  const model = typeof spec?.model === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(spec.model) ? spec.model : null;
+  const effort = typeof spec?.effort === "string" && EFFORT_LEVELS.includes(spec.effort) ? spec.effort : null;
+  return { model, effort };
+}
+
 function runOf(programs, key, fallback) {
   const r = programs?.[key]?.run;
   return Array.isArray(r) && r.length ? r : [fallback];
@@ -360,7 +368,11 @@ export function buildInvocation({
   images = [],
   programs = {},
   noAutoPath = null,
+  model: rawModel = null,
+  effort: rawEffort = null,
 } = {}) {
+  // Gemini: l'effort è nel nome del modello (gemini-4-neon-high), la chat passa già l'id completo.
+  const { model, effort } = cleanModelSpec({ model: rawModel, effort: rawEffort });
   const effectiveMode = ["plan", "edits", "auto"].includes(mode) ? mode : "plan";
   const extraDirs = (Array.isArray(addDirs) ? addDirs : []).filter(Boolean);
   const imageList = (Array.isArray(images) ? images : []).filter(Boolean);
@@ -379,6 +391,8 @@ export function buildInvocation({
       MODES.claude[effectiveMode],
     ];
     if (session) argv.push("--resume", session);
+    if (model) argv.push("--model", model);
+    if (effort && effort !== "none" && effort !== "ultra") argv.push("--effort", effort);
     for (const d of extraDirs) argv.push("--add-dir", d);
     const mcp = effectiveMode === "plan" ? [] : mcpNamesIn(cwd, ".mcp.json");
     const allowed = [...CLAUDE_ALLOW[effectiveMode], ...mcp.map((n) => `mcp__${n}`)];
@@ -394,6 +408,8 @@ export function buildInvocation({
     }
     const argv = [...pre, "-p", prompt, "--output-format", "stream-json", "--mode", geminiMode];
     if (session) argv.push("--conversation", session);
+    // Va dopo quello del wrapper (agyn): agy usa l'ultimo --model.
+    if (model) argv.push("--model", model);
     for (const d of extraDirs) argv.push("--add-dir", d);
     const mcp = mcpNamesIn(cwd, ".agents/plugins/progetto/mcp_config.json");
     const allow = [...GEMINI_ALLOW[effectiveMode], ...mcp.map((n) => `mcp(progetto_${n}/*)`)];
@@ -413,6 +429,10 @@ export function buildInvocation({
           : ["-s", "read-only"];
     const addDirFlags = extraDirs.flatMap((d) => ["--add-dir", d]);
     const imageFlags = imageList.flatMap((img) => ["-i", img]);
+    const modelFlags = [
+      ...(model ? ["-m", model] : []),
+      ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []),
+    ];
 
     let argv;
     if (session) {
@@ -423,6 +443,7 @@ export function buildInvocation({
         "exec",
         ...(cwd ? ["-C", cwd] : []),
         ...sandboxFlags,
+        ...modelFlags,
         ...addDirFlags,
         "resume",
         "--json",
@@ -438,6 +459,7 @@ export function buildInvocation({
         "--json",
         ...(cwd ? ["-C", cwd] : []),
         ...sandboxFlags,
+        ...modelFlags,
         ...addDirFlags,
         ...imageFlags,
         ...(imageFlags.length ? ["--"] : []),

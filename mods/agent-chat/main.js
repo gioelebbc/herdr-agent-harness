@@ -38,6 +38,14 @@ const COLLAB_MODES = [
   { key: "discuss", name: "Confronto", short: "Confronto", hint: "Più agenti ragionano insieme (2 round + sintesi)" },
   { key: "review", name: "Builder + Reviewer", short: "Builder+Review", hint: "Uno implementa, un altro fa review del diff" },
 ];
+// Effort dei modelli (nomi delle CLI → etichette).
+const EFFORT_NAMES = { none: "nessuno", low: "basso", medium: "medio", high: "alto", xhigh: "molto alto", max: "max", ultra: "ultra" };
+const shortDateTime = (ms) => {
+  const d = new Date(ms);
+  const p2 = (n) => String(n).padStart(2, "0");
+  return `${d.getDate()}/${d.getMonth() + 1} alle ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+};
+const MODEL_CATALOG_TTL = 24 * 60 * 60 * 1000; // l'elenco dei modelli si aggiorna una volta al giorno
 const MODES = [
   { key: "plan", name: "Piano", hint: "legge ovunque e propone, non modifica", color: "ansi4" },
   { key: "edits", name: "Modifiche", hint: "legge e modifica file ovunque, niente comandi", color: "ansi3" },
@@ -181,6 +189,12 @@ export default class AgentChat extends View {
     this.drainPending = false; // un turno è finito: alla prima occasione parte il prossimo in coda
     this.sendNowId = null; // messaggio da mandare appena il turno interrotto si chiude
     this.turnStartedAt = 0; // quando è partito l'ultimo turno lanciato da questa vista
+    // Modello ed effort per agente: { claude: { model, name, effort, id }, ... } (id = quello passato alla CLI).
+    this.models = savedUi?.models && typeof savedUi.models === "object" ? savedUi.models : {};
+    this.reviewRoles = savedUi?.reviewRoles ?? null; // { builder, reviewer } per Builder + Reviewer
+    this.catalog = null; // elenco modelli da data/agent-chat/models.json (harness/models.mjs)
+    this.catalogLoading = false;
+    this.expandedAgent = null; // provider aperto nel menu dei modelli
     this.lastShellDraft = (p.draft ?? "").trimStart().startsWith("!");
     this.input.on("change", (_e, cx) => {
       if (this.plainEnter(cx)) return;
@@ -242,6 +256,7 @@ export default class AgentChat extends View {
       await this.loadRoles();
       await this.refresh();
       await this.loadQueue();
+      this.loadCatalog(cx);
       const resolved = resolveChatSelection({
         props: p,
         savedUi: this.readUiState(),
@@ -324,6 +339,8 @@ export default class AgentChat extends View {
       agent: this.agent ?? null,
       mode: this.mode ?? null,
       collabMode: this.collabMode ?? null,
+      models: this.models ?? {},
+      reviewRoles: this.reviewRoles ?? null,
       at: Date.now(),
     };
     if (this.role !== undefined) entry.role = this.role;
@@ -415,6 +432,87 @@ export default class AgentChat extends View {
     if (cx && done.ok && !done.stopped && shouldAutoCompact(this.events, done.agent, this.config)) {
       this.compact(cx, { auto: true, agent: done.agent });
     }
+  }
+
+  // ---- Modelli ed effort ----
+  loadCatalog(cx, force = false) {
+    const path = `${appHome()}/data/agent-chat/models.json`;
+    cx.spawn(async (cx) => {
+      let cat = null;
+      try { cat = JSON.parse((await readTextFile(path)) ?? "null"); } catch {}
+      if (cat) { this.catalog = cat; cx.notify(); }
+      if ((!force && cat && Date.now() - (cat.at ?? 0) < MODEL_CATALOG_TTL) || this.catalogLoading) return;
+      this.catalogLoading = true;
+      cx.notify();
+      try {
+        await exec("/bin/zsh", ["-lc", `node ${shellQuote(appHome() + "/harness/models.mjs")} ${shellQuote(path)}`]);
+        this.catalog = JSON.parse((await readTextFile(path)) ?? "null") ?? this.catalog;
+      } catch {}
+      this.catalogLoading = false;
+      cx.notify();
+    });
+  }
+
+  modelList(agent) {
+    return Array.isArray(this.catalog?.[agent]) ? this.catalog[agent] : [];
+  }
+
+  modelEntry(agent) {
+    const id = this.models[agent]?.model;
+    return id ? (this.modelList(agent).find((m) => m.id === id) ?? null) : null;
+  }
+
+  // Id da passare alla CLI: per Gemini la variante con l'effort nel nome.
+  modelSpecFor(entry, effort) {
+    const v = entry.variants;
+    const id = v ? (v[effort] ?? v.high ?? v.default ?? Object.values(v)[0]) : entry.id;
+    return { model: entry.id, name: entry.name, effort: effort ?? null, id };
+  }
+
+  pickModel(agent, entry) {
+    const prev = this.models[agent] ?? {};
+    const effort = entry && prev.effort && (entry.efforts ?? []).includes(prev.effort) ? prev.effort : null;
+    this.models = { ...this.models, [agent]: entry ? this.modelSpecFor(entry, effort) : null };
+    this.saveUiState();
+  }
+
+  pickEffort(agent, effort) {
+    const entry = this.modelEntry(agent);
+    if (!entry) return;
+    this.models = { ...this.models, [agent]: this.modelSpecFor(entry, effort) };
+    this.saveUiState();
+  }
+
+  modelLabel(agent) {
+    if (agent === "auto") return "Auto";
+    const spec = this.models[agent];
+    if (!spec?.model) return AGENTS[agent]?.name ?? agent;
+    const name = this.modelEntry(agent)?.name ?? spec.name ?? spec.model;
+    return spec.effort ? `${name} · ${EFFORT_NAMES[spec.effort] ?? spec.effort}` : name;
+  }
+
+  // Per il runner (--models): solo gli agenti con un modello scelto.
+  modelSpecs() {
+    const out = {};
+    for (const a of Object.keys(AGENTS)) {
+      const spec = this.models[a];
+      if (!spec?.model) continue;
+      const entry = this.modelEntry(a);
+      const cur = entry ? this.modelSpecFor(entry, spec.effort) : spec;
+      if (!cur.id) continue;
+      out[a] = { model: cur.id, ...(cur.effort && a !== "gemini" ? { effort: cur.effort } : {}) };
+    }
+    return out;
+  }
+
+  // Builder + Reviewer: due agenti diversi tra quelli che partecipano.
+  resolvedReviewRoles() {
+    const pool = this.activeCollabAgents();
+    let builder = this.reviewRoles?.builder;
+    if (!pool.includes(builder)) builder = pool.includes(this.agent) ? this.agent : pool[0];
+    let reviewer = this.reviewRoles?.reviewer;
+    if (!pool.includes(reviewer) || reviewer === builder) reviewer = pool.find((a) => a !== builder) ?? null;
+    return { builder, reviewer };
   }
 
   // ---- Coda dei messaggi ----
@@ -668,6 +766,13 @@ export default class AgentChat extends View {
     const collabMode = allowed.length >= 2 && this.collabMode ? this.collabMode : "single";
     const collabAgents = collabMode !== "single" ? this.activeCollabAgents() : [];
     const role = this.roles.find((r) => r.key === this.role) ?? null;
+    const modelSpecs = this.modelSpecs();
+    const reviewRoles = collabMode === "review" ? this.resolvedReviewRoles() : null;
+    const modelLabel = reviewRoles?.reviewer
+      ? `${this.modelLabel(reviewRoles.builder)} → ${this.modelLabel(reviewRoles.reviewer)}`
+      : collabMode === "discuss"
+        ? collabAgents.map((a) => this.modelLabel(a)).join(" · ")
+        : agent && agent !== "auto" ? this.modelLabel(agent) : null;
     this.saveUiState();
     if (!queued) {
       this.input.set_value("");
@@ -712,6 +817,7 @@ export default class AgentChat extends View {
           mode,
           ...(collabMode !== "single" ? { collab: collabMode, collabAgents } : {}),
           role: role?.key ?? null,
+          ...(modelLabel ? { modelLabel } : {}),
           ...(images.length ? { images } : {}),
           at: Date.now(),
         }) + "\n", cur);
@@ -736,6 +842,8 @@ export default class AgentChat extends View {
           "--prompt-file", promptPath,
         ];
         if (collabMode !== "single" && collabAgents.length) argv.push("--collab-agents", collabAgents.join(","));
+        if (Object.keys(modelSpecs).length) argv.push("--models", JSON.stringify(modelSpecs));
+        if (reviewRoles?.builder && reviewRoles?.reviewer) argv.push("--builder", reviewRoles.builder, "--reviewer", reviewRoles.reviewer);
         if (session) argv.push("--session", session);
         // Il runner accetta un solo --add-dir con le cartelle separate da a capo.
         const addDirs = [...(this.wt ? [this.wt.main] : []), ...repoDirs, ...(images.length ? [`${this.dir}/allegati`] : [])];
@@ -825,7 +933,7 @@ export default class AgentChat extends View {
         v_flex().px(12).py(8).rounded(10).bg(t.selected).text_color(t.foreground).text_size(13)
           .when((e.images ?? []).length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().pb(4).children(e.images.map((p, k) => this.thumb("ui" + i + "-" + k, p, t, 120)))))
           .child(this.md("u" + i, e.text)))
-        .child(div().text_size(10.5).text_color(t.dim).child(`a ${who}${collab ? " · " + collab : ""} · ${mode?.name ?? e.mode}${e.role ? " · " + (this.roles.find((r) => r.key === e.role)?.name ?? e.role) : ""}`));
+        .child(div().text_size(10.5).text_color(t.dim).child(`a ${e.modelLabel ?? who}${collab ? " · " + collab : ""} · ${mode?.name ?? e.mode}${e.role ? " · " + (this.roles.find((r) => r.key === e.role)?.name ?? e.role) : ""}`));
     }
     if (e.t === "text") {
       return v_flex().id("m" + i).gap(4).pr(30)
@@ -1414,7 +1522,7 @@ function run(argv) {
     const open = this.openMenu === "agent";
     const isAuto = this.agent === "auto";
     const activeAgent = AGENTS[this.agent];
-    const label = isAuto ? "Auto" : (activeAgent?.name ?? this.agent ?? "Claude");
+    const label = isAuto ? "Auto" : this.modelLabel(this.agent ?? "claude");
     const icon = isAuto ? autoIcon(t.accent) : (activeAgent?.icon() ?? null);
     const trigger = this.dropdownTrigger("dd-agent", t, {
       label,
@@ -1434,18 +1542,7 @@ function run(argv) {
         active: isAuto,
         onClick: () => { this.agent = "auto"; this.openMenu = null; this.saveUiState(); },
       }),
-      ...allowed.map((k) => {
-        const a = AGENTS[k];
-        const q = formatQuotaStatus(this.quota, k, now);
-        return this.menuItem("ag-opt-" + k, t, {
-          left: h_flex().gap(5).items_center().flex_none().child(checkMark(this.agent === k)).child(a.icon()),
-          title: a.name,
-          right: q.text,
-          rightColor: q.blocked || q.hot ? t.blocked : t.dim,
-          active: this.agent === k,
-          onClick: () => { this.agent = k; this.openMenu = null; this.saveUiState(); },
-        });
-      }),
+      ...this.modelMenuRows("ag", t, { selected: this.agent, onAgent: (k) => { this.agent = k; this.saveUiState(); } }),
       div().h(1).my(4).bg(t.border),
       this.menuItem("ag-pref-swap", t, {
         left: checkMark(Boolean(this.config.autoSwap)),
@@ -1460,11 +1557,110 @@ function run(argv) {
         onClick: (cx) => this.toggleOrchPref("waitReset", cx),
       }),
     ];
+    rows.push(this.menuItem("ag-models-refresh", t, {
+      left: checkMark(false),
+      title: this.catalogLoading ? "Aggiorno l'elenco modelli…" : "Aggiorna elenco modelli",
+      subtitle: this.catalog?.at ? `letto il ${shortDateTime(this.catalog.at)}` : null,
+      enabled: !this.catalogLoading,
+      onClick: (cx) => this.loadCatalog(cx, true),
+    }));
     if (allowed.length < Object.keys(AGENTS).length) {
       rows.push(div().px(10).pt(3).text_size(10).text_color(t.dim).child("Agenti limitati da .agents/config.json"));
     }
     return Popup.new("pop-agent", trigger).anchor("bottom_left")
-      .when(open, (el) => el.content(this.dropdownPanel("menu-agent", t, 265, rows)));
+      .when(open, (el) => el.content(this.dropdownPanel("menu-agent", t, 300, rows)));
+  }
+
+  // Provider come righe che si aprono: dentro i modelli e, sotto, l'effort del modello scelto.
+  modelMenuRows(prefix, t, { selected, exclude = [], onAgent }) {
+    const now = Date.now();
+    const check = (on) => div().w(12).flex_none().text_size(11).text_color(on ? t.accent : t.dim).child(on ? "✓" : "");
+    const rows = [];
+    for (const k of this.allowed()) {
+      if (exclude.includes(k)) continue;
+      const a = AGENTS[k];
+      const q = formatQuotaStatus(this.quota, k, now);
+      const exp = this.expandedAgent === k;
+      const chosen = this.models[k]?.model ? this.modelLabel(k) : "Modello predefinito";
+      rows.push(this.menuItem(`${prefix}-ag-${k}`, t, {
+        left: h_flex().gap(5).items_center().flex_none().child(check(selected === k)).child(a.icon()),
+        title: a.name,
+        subtitle: chosen,
+        right: `${q.text ? q.text + "  " : ""}${exp ? "▴" : "▾"}`,
+        rightColor: q.blocked || q.hot ? t.blocked : t.dim,
+        active: selected === k,
+        onClick: () => { onAgent(k); this.expandedAgent = exp ? null : k; },
+      }));
+      if (!exp) continue;
+      const list = this.modelList(k);
+      const cur = this.models[k]?.model ?? null;
+      const modelRows = [
+        this.menuItem(`${prefix}-md-${k}-def`, t, {
+          left: div().w(24).flex_none().flex().justify_end().child(check(!cur)),
+          title: "Predefinito",
+          subtitle: "quello impostato nella CLI",
+          onClick: () => { this.pickModel(k, null); onAgent(k); },
+        }),
+        ...list.map((m, j) => this.menuItem(`${prefix}-md-${k}-${j}`, t, {
+          left: div().w(24).flex_none().flex().justify_end().child(check(cur === m.id)),
+          title: m.name,
+          onClick: () => { this.pickModel(k, m); onAgent(k); },
+        })),
+      ];
+      rows.push(v_flex().id(`${prefix}-ml-${k}`).max_h(240).overflow_y_scrollbar().children(modelRows));
+      if (!list.length) {
+        rows.push(div().px(34).py(3).text_size(10.5).text_color(t.dim)
+          .child(this.catalogLoading ? "Carico l'elenco…" : "Elenco non disponibile: prova «Aggiorna elenco modelli»"));
+      }
+      const entry = this.modelEntry(k);
+      if (entry?.efforts?.length) rows.push(this.effortRow(`${prefix}-ef-${k}`, t, k, entry));
+    }
+    return rows;
+  }
+
+  effortRow(id, t, agent, entry) {
+    const cur = this.models[agent]?.effort ?? null;
+    const chip = (key, label, on) => div().id(`${id}-${key}`).px(6).py(2).rounded(5).text_size(10.5)
+      .bg(on ? t.accent : t.raised).text_color(on ? "#ffffff" : t.foreground)
+      .border_1().border_color(on ? t.accent : t.border)
+      .cursor_pointer().hover((st) => st.bg(on ? t.accent : t.hover))
+      .on_click((_e, cx) => { cx.stop_propagation(); this.pickEffort(agent, key === "def" ? null : key); cx.notify(); })
+      .child(label);
+    return h_flex().pl(34).pr(10).py(5).gap(4).items_center().flex_wrap()
+      .child(div().text_size(10.5).text_color(t.dim).pr(2).child("Effort"))
+      .child(chip("def", "predefinito", !cur))
+      .children(entry.efforts.map((e) => chip(e, EFFORT_NAMES[e] ?? e, cur === e)));
+  }
+
+  // Builder + Reviewer: chi implementa e chi rivede, ognuno con il suo modello.
+  reviewRolesRow(t) {
+    const { builder, reviewer } = this.resolvedReviewRoles();
+    if (!builder || !reviewer) return div();
+    return h_flex().gap(6).items_center().flex_wrap()
+      .child(div().text_size(10.5).text_color(t.dim).child("Builder"))
+      .child(this.reviewRoleDropdown("builder", t, builder, reviewer))
+      .child(div().text_size(10.5).text_color(t.dim).child("→  Reviewer"))
+      .child(this.reviewRoleDropdown("reviewer", t, reviewer, builder))
+      .child(div().text_size(10.5).text_color(t.dim).pl(4).child("fino a 2 giri di review"));
+  }
+
+  reviewRoleDropdown(role, t, current, other) {
+    const key = "rr-" + role;
+    const open = this.openMenu === key;
+    const trigger = this.dropdownTrigger("dd-" + key, t, {
+      label: this.modelLabel(current),
+      icon: AGENTS[current]?.icon() ?? null,
+      open,
+      enabled: !this.running,
+      onToggle: (cx) => { this.expandedAgent = current; this.toggleMenu(key, cx); },
+    });
+    const rows = this.modelMenuRows(key, t, {
+      selected: current,
+      exclude: [other],
+      onAgent: (k) => { this.reviewRoles = { ...this.resolvedReviewRoles(), [role]: k }; this.saveUiState(); },
+    });
+    return Popup.new("pop-" + key, trigger).anchor("bottom_left")
+      .when(open, (el) => el.content(this.dropdownPanel("menu-" + key, t, 300, rows)));
   }
 
   collabDropdown(t, allowed) {
@@ -1706,6 +1902,7 @@ function run(argv) {
           .child(this.running
             ? this.pill("stop", t, "Stop (Esc)", true, t.blocked, (cx) => this.stop(cx))
             : this.pill("send", t, isShellDraft ? "Esegui ↵" : "Invia ↵", true, isShellDraft ? (t.ansi6 ?? t.accent) : t.accent, (cx) => this.send(cx))))
+        .when(this.collabMode === "review" && allowed.length >= 2, (el) => el.child(this.reviewRolesRow(t)))
         .child(this.statusRow(t)));
   }
 

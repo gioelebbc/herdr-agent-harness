@@ -22,6 +22,7 @@ import {
   buildInvocation,
   createParser,
   detectRateLimit,
+  cleanModelSpec,
 } from "./providers.mjs";
 import {
   DEFAULT_FALLBACK_ORDER,
@@ -107,6 +108,18 @@ const defaultAllowed =
     : [...SUPPORTED_AGENTS];
 const allowed = parseAgentList(args.allowed, defaultAllowed);
 const collabAgents = parseAgentList(args["collab-agents"], allowed);
+// Modello ed effort per agente scelti nella chat: {"claude":{"model":"opus","effort":"high"},...}
+const agentModels = (() => {
+  try {
+    const raw = JSON.parse(args.models || "{}");
+    return Object.fromEntries(SUPPORTED_AGENTS.map((a) => [a, cleanModelSpec(raw?.[a])]));
+  } catch {
+    return {};
+  }
+})();
+// Builder + Reviewer scelti nella chat (devono essere due agenti diversi).
+const requestedBuilder = SUPPORTED_AGENTS.includes(args.builder) ? args.builder : null;
+const requestedReviewer = SUPPORTED_AGENTS.includes(args.reviewer) ? args.reviewer : null;
 
 const eventsPath = path.join(dir, "events.jsonl");
 const livePath = path.join(dir, "live.txt");
@@ -262,6 +275,7 @@ function runProviderTurn({
         images,
         programs,
         noAutoPath,
+        ...(agentModels[agent] ?? {}),
       });
     } catch (err) {
       resolve({
@@ -1071,7 +1085,14 @@ async function runReviewMode() {
   const candidates = pool.length ? pool : allowed;
 
   let builder;
+  const preferredBuilder = requestedBuilder ?? requestedAgent;
   if (
+    preferredBuilder !== "auto" &&
+    candidates.includes(preferredBuilder) &&
+    (!autoSwap || !isBlocked(quota[preferredBuilder], Date.now()))
+  ) {
+    builder = preferredBuilder;
+  } else if (
     requestedAgent !== "auto" &&
     candidates.includes(requestedAgent) &&
     (!autoSwap || !isBlocked(quota[requestedAgent], Date.now()))
@@ -1081,7 +1102,11 @@ async function runReviewMode() {
     builder = pickAgent(quota, { allowed: candidates, fallbackOrder }).agent || candidates[0];
   }
 
-  let reviewer = pickAgent(quota, { allowed: candidates, fallbackOrder, exclude: [builder] }).agent;
+  let reviewer =
+    requestedReviewer && requestedReviewer !== builder && candidates.includes(requestedReviewer) &&
+    !isBlocked(quota[requestedReviewer], Date.now())
+      ? requestedReviewer
+      : pickAgent(quota, { allowed: candidates, fallbackOrder, exclude: [builder] }).agent;
   if (!reviewer) {
     // Nessun secondo agente disponibile: ripiega sul singolo con una nota chiara
     emit(
