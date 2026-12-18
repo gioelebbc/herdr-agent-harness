@@ -175,6 +175,12 @@ export default class AgentChat extends View {
     this.input.on("submit", (e, cx) => { if (e.shift) this.newline(); else this.enterKey(cx); cx.notify(); });
     this.input.on("paste_other", (_e, cx) => this.pasteImage(cx));
     this.attachments = []; // immagini da mandare col prossimo messaggio (percorsi assoluti in <chat>/allegati)
+    // Coda: messaggi scritti mentre un agente lavora. Partono da soli a fine turno, in ordine;
+    // "Invia ora" interrompe il turno e manda subito quel messaggio. Salvata in <chat>/queue.json.
+    this.queue = []; // [{ id, text, images }]
+    this.drainPending = false; // un turno è finito: alla prima occasione parte il prossimo in coda
+    this.sendNowId = null; // messaggio da mandare appena il turno interrotto si chiude
+    this.turnStartedAt = 0; // quando è partito l'ultimo turno lanciato da questa vista
     this.lastShellDraft = (p.draft ?? "").trimStart().startsWith("!");
     this.input.on("change", (_e, cx) => {
       if (this.plainEnter(cx)) return;
@@ -235,6 +241,7 @@ export default class AgentChat extends View {
       this.collabAgents = [...allowed];
       await this.loadRoles();
       await this.refresh();
+      await this.loadQueue();
       const resolved = resolveChatSelection({
         props: p,
         savedUi: this.readUiState(),
@@ -295,6 +302,7 @@ export default class AgentChat extends View {
       }
       if (this.dict && !this.dictPolling) this.pollDictation(cx);
       this.takeMentionRequest(cx);
+      this.drainQueue(cx);
       this.syncAutoCompact(cx);
       this.syncOrchPrefs(cx);
     });
@@ -366,6 +374,9 @@ export default class AgentChat extends View {
     const last = [...this.events].reverse();
     const done = last.find((e) => e.t === "done");
     if (!done) return;
+    // Coda: solo per la fine del turno lanciato qui (non per un "done" vecchio letto mentre il nuovo
+    // turno sta partendo). Un turno interrotto con Stop non fa partire la coda, "Invia ora" sì.
+    if (this.queue.length && (done.at ?? 0) >= this.turnStartedAt && (!done.stopped || this.sendNowId)) this.drainPending = true;
     if (done.agent === "shell") {
       if (!this.viewing()) {
         const sh = last.find((e) => e.t === "shell");
@@ -404,6 +415,74 @@ export default class AgentChat extends View {
     if (cx && done.ok && !done.stopped && shouldAutoCompact(this.events, done.agent, this.config)) {
       this.compact(cx, { auto: true, agent: done.agent });
     }
+  }
+
+  // ---- Coda dei messaggi ----
+  async loadQueue() {
+    try {
+      const q = JSON.parse((await readTextFile(`${this.dir}/queue.json`)) ?? "[]");
+      this.queue = Array.isArray(q) ? q.filter((m) => m && typeof m.text === "string") : [];
+    } catch { this.queue = []; }
+  }
+
+  saveQueue() {
+    const path = `${this.dir}/queue.json`;
+    const body = JSON.stringify(this.queue, null, 2);
+    mkdir(this.dir, { recursive: true })
+      .then(() => readTextFile(path))
+      .then((cur) => writeTextFile(path, body, cur))
+      .catch(() => {});
+  }
+
+  enqueue(text, images) {
+    this.queue.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), text, images });
+    this.saveQueue();
+  }
+
+  removeQueued(id) {
+    this.queue = this.queue.filter((m) => m.id !== id);
+    if (this.sendNowId === id) this.sendNowId = null;
+    this.saveQueue();
+  }
+
+  // Rimette il messaggio nella casella per correggerlo (in fondo a quello che stai già scrivendo).
+  editQueued(id) {
+    const m = this.queue.find((x) => x.id === id);
+    if (!m) return;
+    this.removeQueued(id);
+    const cur = this.input.value();
+    this.input.set_value(cur.trim() ? `${cur.replace(/\s*$/, "\n")}${m.text}` : m.text);
+    this.attachments = [...this.attachments, ...(m.images ?? []).filter((p) => !this.attachments.includes(p))];
+    this.input.focus();
+  }
+
+  // "Invia ora": se un agente lavora lo interrompe e il messaggio parte appena il turno si chiude.
+  sendNow(id, cx) {
+    if (!this.queue.some((m) => m.id === id)) return;
+    if (!this.running) { this.dispatchQueued(id, cx); return; }
+    this.sendNowId = id;
+    this.stop(cx);
+  }
+
+  drainQueue(cx) {
+    if (!this.drainPending || this.running || this.refreshing) return;
+    this.drainPending = false;
+    const id = this.sendNowId ?? this.queue[0]?.id;
+    this.sendNowId = null;
+    if (id) this.dispatchQueued(id, cx);
+  }
+
+  dispatchQueued(id, cx) {
+    const m = this.queue.find((x) => x.id === id);
+    if (!m || this.running) return;
+    this.removeQueued(id);
+    const images = m.images ?? [];
+    if (!images.length && m.text.startsWith("!")) {
+      const cmd = m.text.slice(1).trim();
+      if (cmd) this.runShell(cmd, cx, { fromQueue: true });
+      return;
+    }
+    this.send(cx, { text: m.text, images });
   }
 
   allowed() {
@@ -486,6 +565,7 @@ export default class AgentChat extends View {
     this.runningAgent = target;
     this.runningCompact = true;
     this.runningSince = Date.now();
+    this.turnStartedAt = this.runningSince;
     this.wasRunning = true;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -522,15 +602,18 @@ export default class AgentChat extends View {
     });
   }
 
-  async runShell(command, cx) {
+  async runShell(command, cx, { fromQueue = false } = {}) {
     if (!command || this.running) return;
     this.openMenu = null;
-    this.input.set_value("");
-    this.lastShellDraft = false;
+    if (!fromQueue) {
+      this.input.set_value("");
+      this.lastShellDraft = false;
+    }
     this.running = true;
     this.runningAgent = "shell";
     this.runningCommand = command;
     this.runningSince = Date.now();
+    this.turnStartedAt = this.runningSince;
     this.wasRunning = true;
     this.pinToBottom(cx);
     cx.spawn(async (cx) => {
@@ -556,17 +639,29 @@ export default class AgentChat extends View {
     });
   }
 
-  async send(cx) {
-    const images = this.attachments.slice();
-    const text = this.input.value().trim() || (images.length ? "Guarda l'immagine allegata." : "");
-    if (!text || this.running) return;
+  // queued = messaggio preso dalla coda: non tocca la casella né gli allegati che stai preparando.
+  async send(cx, queued = null) {
+    const images = queued ? (queued.images ?? []) : this.attachments.slice();
+    const text = queued ? queued.text : (this.input.value().trim() || (images.length ? "Guarda l'immagine allegata." : ""));
+    if (!text) return;
+    if (this.running) {
+      if (queued) return;
+      // Un agente sta lavorando: il messaggio va in coda e parte da solo a fine turno.
+      this.enqueue(text, images);
+      this.attachments = [];
+      this.input.set_value("");
+      this.lastShellDraft = false;
+      this.mention = null;
+      cx.notify();
+      return;
+    }
     if (!images.length && text.startsWith("!")) {
       const cmd = text.slice(1).trim();
       if (!cmd) return;
-      return this.runShell(cmd, cx);
+      return this.runShell(cmd, cx, { fromQueue: Boolean(queued) });
     }
     this.openMenu = null;
-    this.attachments = [];
+    if (!queued) this.attachments = [];
     const allowed = this.allowed();
     const agent = this.agent;
     const mode = this.mode;
@@ -574,12 +669,15 @@ export default class AgentChat extends View {
     const collabAgents = collabMode !== "single" ? this.activeCollabAgents() : [];
     const role = this.roles.find((r) => r.key === this.role) ?? null;
     this.saveUiState();
-    this.input.set_value("");
-    this.lastShellDraft = false;
+    if (!queued) {
+      this.input.set_value("");
+      this.lastShellDraft = false;
+    }
     this.running = true;
     this.runningAgent = agent;
     this.runningCommand = "";
     this.runningSince = Date.now();
+    this.turnStartedAt = this.runningSince;
     this.wasRunning = true;
     this.pinToBottom(cx);
     cx.spawn(async (cx) => {
@@ -875,7 +973,7 @@ export default class AgentChat extends View {
       .child(image(rel).size(size));
   }
   addFiles(paths, cx) {
-    if (!paths?.length || this.running) return;
+    if (!paths?.length) return;
     const isImg = (p) => /\.(png|jpe?g|gif|webp|heic|heif|tiff?|bmp)$/i.test(p);
     const others = paths.filter((p) => !isImg(p));
     if (others.length) { const cur = this.input.value(); this.input.set_value((cur ? cur.replace(/\s*$/, " ") : "") + others.join(" ") + " "); }
@@ -892,7 +990,6 @@ export default class AgentChat extends View {
     });
   }
   pasteImage(cx) {
-    if (this.running) return;
     cx.spawn(async (cx) => {
       const out = `${this.dir}/allegati/${Date.now()}-incollata.png`;
       // Appunti → PNG (anche se l'app ha copiato TIFF, es. Anteprima). Se gli appunti hanno file copiati dal Finder, li allega.
@@ -1193,6 +1290,21 @@ function run(argv) {
     this.input.focus();
     notify({ title: "Citato nella chat", body: token, timeout: 2500 });
     cx.notify();
+  }
+
+  // Messaggi in coda sopra la casella: partono da soli a fine turno, in ordine.
+  queueList(t) {
+    return v_flex().gap(4).children(this.queue.map((m, k) => {
+      const first = m.text.split("\n").find((l) => l.trim()) ?? "";
+      const waiting = this.sendNowId === m.id;
+      return h_flex().id("q" + m.id).gap(8).items_center().px(10).py(5).rounded(7).bg(t.surface).border_1().border_color(t.border)
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(waiting ? "parte subito" : k === 0 ? "in coda" : `in coda ${k + 1}`))
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).truncate()
+          .child(first + (m.text.includes("\n") ? " …" : "") + (m.images?.length ? ` · ${m.images.length} immagin${m.images.length === 1 ? "e" : "i"}` : "")))
+        .child(this.smallButton("qe" + m.id, t, "Modifica", (cx) => { this.editQueued(m.id); cx.notify(); }))
+        .child(this.smallButton("qx" + m.id, t, "Togli", (cx) => { this.removeQueued(m.id); cx.notify(); }))
+        .when(!waiting, (el) => el.child(this.pill("qs" + m.id, t, "Invia ora", true, t.accent, (cx) => this.sendNow(m.id, cx))));
+    }));
   }
 
   smallButton(id, t, label, onClick) {
@@ -1568,6 +1680,7 @@ function run(argv) {
       // Composer
       .child(v_flex().flex_none().px(14).pt(8).pb(12).gap(8).border_t_1().border_color(t.border).bg(t.chrome)
         .when(Boolean(this.mention), (el) => el.child(this.mentionList(t)))
+        .when(this.queue.length > 0, (el) => el.child(this.queueList(t)))
         .when(this.attachments.length > 0, (el) => el.child(h_flex().gap(8).flex_wrap().items_end()
           .children(this.attachments.map((p, k) => v_flex().gap(2).items_center()
             .child(this.thumb("at" + k, p, t, 64))
@@ -1587,8 +1700,8 @@ function run(argv) {
           .child(this.collabDropdown(t, allowed))
           .child(this.modeDropdown(t, mode))
           .when(this.roles.length > 0, (el) => el.child(this.roleDropdown(t)))
-          .child(div().flex_1().min_w(0).text_size(10.5).text_color(isShellDraft ? (t.ansi6 ?? t.accent) : t.dim).pl(4).truncate().child(isShellDraft ? `Terminale · esegue in ${baseName(this.folder)} (0 token · output nel contesto)` : mode.hint))
-          .child(this.pill("img", t, "+ Immagine", false, t.accent, (cx) => this.pickImages(cx), !this.running))
+          .child(div().flex_1().min_w(0).text_size(10.5).text_color(isShellDraft ? (t.ansi6 ?? t.accent) : t.dim).pl(4).truncate().child(this.running ? "Sta lavorando: Invio mette il messaggio in coda" : isShellDraft ? `Terminale · esegue in ${baseName(this.folder)} (0 token · output nel contesto)` : mode.hint))
+          .child(this.pill("img", t, "+ Immagine", false, t.accent, (cx) => this.pickImages(cx)))
           .child(this.dictPill(t))
           .child(this.running
             ? this.pill("stop", t, "Stop (Esc)", true, t.blocked, (cx) => this.stop(cx))
